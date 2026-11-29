@@ -53,13 +53,14 @@ public sealed class NuPacks : Panel
     private readonly FlowLayoutPanel _packChecks = new() { Dock = DockStyle.Bottom, Height = 38, BackColor = NuTheme.Panel, Padding = new Padding(20, 4, 20, 4), FlowDirection = FlowDirection.LeftToRight, WrapContents = false, AutoScroll = true };
     private readonly FlowLayoutPanel _foot = new() { Dock = DockStyle.Bottom, Height = 150, BackColor = NuTheme.Ground, Padding = new Padding(20, 4, 20, 4), FlowDirection = FlowDirection.LeftToRight, WrapContents = false, AutoScroll = true };
     private readonly CheckBox _calcToggle = new() { Text = "Калькулятор", AutoSize = true, Checked = true, ForeColor = NuTheme.Text, Font = NuTheme.F(9.5f) };
-    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 8000 };
+    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 60000 };   // PACKS-06: раз в минуту, не каждые 8 с
     private readonly List<PackRow> _rows = new();
     private Dictionary<long, PackPrice> _prices = new();
     private Dictionary<long, int> _inv = new();
     private string _lastNotified = "";
     private string _capturePath = "";
     private DateTime _lastSeen = DateTime.MinValue;
+    private long _lastLen = -1;
     private bool _loading;
 
     public NuPacks()
@@ -163,19 +164,33 @@ public sealed class NuPacks : Panel
         _loading = true;
         try
         {
-            if (force || _capturePath.Length == 0 || !File.Exists(_capturePath)) _capturePath = LatestCapture();
+            // ловим и смену файла захвата (новая сессия), и его рост во время записи
+            string latest = LatestCapture();
+            if (latest.Length > 0) _capturePath = latest;
             if (_capturePath.Length == 0) { _source.Text = "Захват не найден — трафик ещё не записан. Себестоимость по каталогу."; }
             else
             {
                 var fi = new FileInfo(_capturePath);
-                if (force || fi.LastWriteTimeUtc != _lastSeen)
+                if (force || fi.LastWriteTimeUtc != _lastSeen || fi.Length != _lastLen)
                 {
-                    _lastSeen = fi.LastWriteTimeUtc;
+                    _lastSeen = fi.LastWriteTimeUtc; _lastLen = fi.Length;
                     _prices = PacksData.ParseSaleLimitFile(_capturePath).ToDictionary(p => p.ItemId);
                     _inv = PacksData.ParseInventoryFile(_capturePath);
-                    _source.Text = "Цены из " + Path.GetFileName(_capturePath) + " · " + _prices.Count + " предметов · " + fi.LastWriteTime.ToString("dd.MM HH:mm");
+                    _source.Text = "Цены из " + Path.GetFileName(_capturePath) + " · " + _prices.Count + " предметов · " + fi.LastWriteTime.ToString("dd.MM HH:mm")
+                                 + (_prices.Count == 0 ? " — откройте в игре «Продам паки»" : "");
                 }
             }
+            // PACKS-07: подтягиваем цены с сервера (от всех устройств), локальные — приоритетнее
+            try
+            {
+                var server = PacksData.FetchServer();
+                if (server.Count > 0)
+                {
+                    foreach (var sp in server) if (!_prices.ContainsKey(sp.ItemId)) _prices[sp.ItemId] = sp;
+                    _source.Text += " · сервер: " + server.Count + " цен";
+                }
+            }
+            catch { }
             _rows.Clear();
             _rows.AddRange(PacksData.Rows(_prices, null, Settings.Packaging, Settings.PackagingRub, Settings.WorkRub, _inv));
             SyncRows();
@@ -198,24 +213,49 @@ public sealed class NuPacks : Panel
         catch { return ""; }
     }
 
+    private readonly List<PackRow> _visible = new();
+    private readonly List<(Panel Card, PictureBox Pic, Label Nm, Label Sell, Label Unit)> _footCards = new();
+    private bool _packChecksFilled;
+
     private void SyncRows()
     {
-        _grid.Rows.Clear();
+        _visible.Clear();
         foreach (var r in _rows)
         {
             if (Settings.ProfitOnly && !r.Profitable) continue;
             if (r.Pct < Settings.MinProfitPct) continue;
-            var idx = _grid.Rows.Add(
-                r.Cargo.Name, r.IngredientName, r.IngredientRub > 0 ? r.IngredientRub + " ₽" : "—",
-                r.CostRub + " ₽", r.TodayRub > 0 ? r.TodayRub + " ₽" : "—", r.BaseRub > 0 ? r.BaseRub + " ₽" : "—",
-                (r.TodayRub > 0 ? (r.Profit >= 0 ? "+" : "") + r.Profit + " ₽" : "—"), SignalText(r),
-                (r.HavePacks > 0 ? r.HavePacks.ToString() : "0"));
-            _grid.Rows[idx].Tag = r;
+            _visible.Add(r);
         }
+        // PACKS-06: инкрементально — меняем только изменившиеся ячейки (без Clear)
+        _grid.SuspendLayout();
+        try
+        {
+            while (_grid.Rows.Count > _visible.Count) _grid.Rows.RemoveAt(_grid.Rows.Count - 1);
+            while (_grid.Rows.Count < _visible.Count) _grid.Rows.Add("", "", "", "", "", "", "", "", "");
+            for (int i = 0; i < _visible.Count; i++)
+            {
+                var r = _visible[i]; var row = _grid.Rows[i];
+                row.Tag = r;
+                SetCell(row, 0, r.Cargo.Name); SetCell(row, 1, r.IngredientName);
+                SetCell(row, 2, r.IngredientRub > 0 ? r.IngredientRub + " ₽" : "—");
+                SetCell(row, 3, r.CostRub + " ₽");
+                SetCell(row, 4, r.TodayRub > 0 ? r.TodayRub + " ₽" : "—");
+                SetCell(row, 5, r.BaseRub > 0 ? r.BaseRub + " ₽" : "—");
+                SetCell(row, 6, r.TodayRub > 0 ? (r.Profit >= 0 ? "+" : "") + r.Profit + " ₽" : "—");
+                SetCell(row, 7, SignalText(r));
+                SetCell(row, 8, r.HavePacks > 0 ? r.HavePacks.ToString() : "0");
+            }
+        }
+        finally { _grid.ResumeLayout(); }
         ShowCalc();
         RefreshFoot();
         FillPackChecks();
         ApplyCalc();
+    }
+
+    private static void SetCell(DataGridViewRow row, int col, string text)
+    {
+        if (!string.Equals(row.Cells[col].Value?.ToString(), text, StringComparison.Ordinal)) row.Cells[col].Value = text;
     }
 
     private static string SignalText(PackRow r)
@@ -248,7 +288,7 @@ public sealed class NuPacks : Panel
         {
             string ing = r.IngredientRub > 0 ? r.IngredientRub + " ₽ (" + r.IngredientSource + ")" : "нет данных";
             text = r.Cargo.Name + "  →  " + r.Cargo.Count + " × " + (r.IngredientName.Length > 0 ? r.IngredientName : "ресурс") + " = " + ing +
-                   "  ·  упаковка " + r.PackagingOverride + "×" + r.PackagingPriceOverride + " ₽  ·  корд " + r.Cargo.Cord + "×" + r.Cargo.CordRub + " ₽  ·  работа " + r.WorkOverride + " ₽" +
+                   "  ·  упаковка " + r.PackagingOverride + "×" + r.PackagingPriceOverride + " ₽  ·  корд " + r.Cargo.Cord + "×" + r.Cargo.CordRub + " ₽  ·  работа " + r.WorkOverride + " ОР" +
                    "\nВ наличии: паков " + r.HavePacks + ", ресурса " + r.HaveIngredient + " (на " + (r.Cargo.Count > 0 ? r.HaveIngredient / r.Cargo.Count : 0) + " паков)   ·   можно продать сегодня: " + CanSell(r) +
                    "\nСебестоимость: " + r.CostRub + " ₽   →   сегодня: " + (r.TodayRub > 0 ? r.TodayRub + " ₽" : "нет цены") +
                    (r.BaseRub > 0 ? " (средняя " + r.BaseRub + " ₽)" : "") + "   →   прибыль: " + (r.TodayRub > 0 ? (r.Profit >= 0 ? "+" : "") + r.Profit + " ₽ (" + r.Pct + "%)" : "—");
@@ -302,35 +342,46 @@ public sealed class NuPacks : Panel
     {
         if (_foot.IsDisposed) return;
         _foot.SuspendLayout();
-        foreach (Control c in _foot.Controls) c.Dispose();
-        _foot.Controls.Clear();
-        foreach (var r in _rows)
+        try
         {
-            var card = new Panel { Width = 268, Height = 128, BackColor = NuTheme.Panel, Margin = new Padding(0, 0, 8, 0), Padding = new Padding(0) };
-            var pic = new PictureBox { Size = new Size(44, 44), Location = new Point(8, 10), SizeMode = PictureBoxSizeMode.Zoom, BackColor = NuTheme.Raised };
-            try { string? ip = IconLoader.ResolvePath("assets/bait_icons/item_" + r.Cargo.Id + ".png"); if (ip != null && File.Exists(ip)) pic.Image = Image.FromFile(ip); } catch { }
-            var nm = new Label { Text = r.Cargo.Name, Location = new Point(58, 8), Width = 204, Height = 20, ForeColor = NuTheme.Text, Font = NuTheme.F(9.5f, FontStyle.Bold) };
-            var sell = new Label { Text = r.TodayRub > 0 ? "Продажа: " + r.TodayRub + " ₽" : "Продажа: —", Location = new Point(58, 30), Width = 204, Height = 18, ForeColor = NuTheme.Soft, Font = NuTheme.F(9f) };
-            var unit = new Label
+            // PACKS-06: контролы создаются ОДИН раз, дальше только обновляем текст (без Clear)
+            while (_footCards.Count < _rows.Count)
             {
-                Text = r.TodayRub > 0
+                var card = new Panel { Width = 268, Height = 128, BackColor = NuTheme.Panel, Margin = new Padding(0, 0, 8, 0), Padding = new Padding(0) };
+                var pic = new PictureBox { Size = new Size(44, 44), Location = new Point(8, 10), SizeMode = PictureBoxSizeMode.Zoom, BackColor = NuTheme.Raised };
+                var nm = new Label { Location = new Point(58, 8), Width = 204, Height = 20, ForeColor = NuTheme.Text, Font = NuTheme.F(9.5f, FontStyle.Bold) };
+                var sell = new Label { Location = new Point(58, 30), Width = 204, Height = 18, ForeColor = NuTheme.Soft, Font = NuTheme.F(9f) };
+                var unit = new Label { Location = new Point(8, 60), Width = 252, Height = 44, ForeColor = NuTheme.AccentText, Font = NuTheme.F(8.8f) };
+                card.Controls.Add(pic); card.Controls.Add(nm); card.Controls.Add(sell); card.Controls.Add(unit);
+                _foot.Controls.Add(card);
+                _footCards.Add((card, pic, nm, sell, unit));
+            }
+            for (int i = 0; i < _footCards.Count; i++)
+            {
+                var (card, pic, nm, sell, unit) = _footCards[i];
+                if (i >= _rows.Count) { card.Visible = false; continue; }
+                var r = _rows[i];
+                card.Visible = true;
+                nm.Text = r.Cargo.Name;
+                sell.Text = r.TodayRub > 0 ? "Продажа: " + r.TodayRub + " ₽" : "Продажа: —";
+                unit.Text = r.TodayRub > 0
                     ? "на 1 ед.: " + (r.TodayRub / 100.0).ToString("0.00", CultureInfo.InvariantCulture) + " ₽"
-                    : "Цены нет — откройте в игре «Продам паки» → «" + r.Cargo.Name + "»",
-                Location = new Point(8, 60), Width = 252, Height = 44, ForeColor = NuTheme.AccentText, Font = NuTheme.F(8.8f)
-            };
-            card.Controls.Add(pic); card.Controls.Add(nm); card.Controls.Add(sell); card.Controls.Add(unit);
-            _foot.Controls.Add(card);
+                    : "Цены нет — откройте в игре «Продам паки» → «" + r.Cargo.Name + "»";
+                if (pic.Image == null)
+                {
+                    try { string? ip = IconLoader.ResolvePath("assets/bait_icons/item_" + r.Cargo.Id + ".png"); if (ip != null && File.Exists(ip)) pic.Image = Image.FromFile(ip); } catch { }
+                }
+            }
         }
-        _foot.ResumeLayout();
+        finally { _foot.ResumeLayout(); }
     }
 
     /// <summary>PACKS-03: галочки выбора паков для уведомлений (сохраняются в packs.json).</summary>
     private void FillPackChecks()
     {
-        if (_packChecks.IsDisposed) return;
+        if (_packChecks.IsDisposed || _packChecksFilled || _rows.Count == 0) return;
+        _packChecksFilled = true;
         _packChecks.SuspendLayout();
-        foreach (Control c in _packChecks.Controls) c.Dispose();
-        _packChecks.Controls.Clear();
         _packChecks.Controls.Add(new Label { Text = "Уведомлять по пакам:", AutoSize = true, ForeColor = NuTheme.Muted, Font = NuTheme.F(9f), Padding = new Padding(0, 7, 8, 0) });
         foreach (var r in _rows)
         {

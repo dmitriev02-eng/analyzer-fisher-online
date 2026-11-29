@@ -32,7 +32,7 @@ public sealed class PackCargo
     public long CostCr;                                     // cost_cr каталога (справочно)
     public int Packaging = 5; public long PackagingRub = 500;   // по скриншоту верстака
     public int Cord = 1; public long CordRub = 200;
-    public long WorkRub = 200;                                 // «работа 200 OP»
+    public long WorkOp = 200;                                  // «работа 200 OP» — очки работы (НЕ деньги)
 }
 
 /// <summary>PACKS-01: строка калькулятора.</summary>
@@ -173,10 +173,25 @@ public static class PacksData
         if (n < 4 || n > 60 || q + n > d.Length) return false;
         s = System.Text.Encoding.ASCII.GetString(d, q, n); q += n; return true;
     }
+    /// <summary>Последняя ошибка чтения файла захвата (для диагностики в интерфейсе).</summary>
+    public static string? LastReadError;
+
+    /// <summary>
+    /// Живой capture.pcapng держит открытым PcapNgWriter (FileShare.Read), поэтому File.ReadAllBytes
+    /// падает с «файл занят». Читаем с FileShare.ReadWrite|Delete — тогда цены видны во время записи.
+    /// </summary>
+    public static byte[] ReadShared(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var ms = new MemoryStream(fs.CanSeek ? (int)Math.Min(fs.Length + 1, int.MaxValue) : 0);
+        fs.CopyTo(ms);
+        return ms.ToArray();
+    }
+
     public static List<PackPrice> ParseSaleLimitFile(string capturePath, DateTime? seenAt = null)
     {
-        try { return ParseSaleLimit(File.ReadAllBytes(capturePath), seenAt ?? File.GetLastWriteTime(capturePath)); }
-        catch { return new(); }
+        try { return ParseSaleLimit(ReadShared(capturePath), seenAt ?? File.GetLastWriteTime(capturePath)); }
+        catch (Exception ex) { LastReadError = ex.Message; return new(); }
     }
 
     public static Dictionary<long, int> ParseSales(byte[] data)
@@ -204,9 +219,37 @@ public static class PacksData
 
     public static Dictionary<long, int> ParseInventoryFile(string capturePath)
     {
-        try { return ParseInventory(File.ReadAllBytes(capturePath)); }
-        catch { return new(); }
+        try { return ParseInventory(ReadShared(capturePath)); }
+        catch (Exception ex) { LastReadError = ex.Message; return new(); }
     }
+
+    /// <summary>PACKS-07: цены паков С СЕРВЕРА — последние по каждому предмету от всех устройств.</summary>
+    public static List<PackPrice> FetchServer(TimeSpan? timeout = null)
+    {
+        var res = new List<PackPrice>();
+        try
+        {
+            var ss = ServerSettings.Load();
+            string baseUrl = (string.IsNullOrWhiteSpace(ss.Url) ? "https://155.212.244.164:8443" : ss.Url).TrimEnd('/');
+            using var h = new HttpClient { Timeout = timeout ?? TimeSpan.FromSeconds(10) };
+            h.DefaultRequestHeaders.UserAgent.ParseAdd("FisherLogger/" + AppInfo.Version);
+            string json = h.GetStringAsync(baseUrl + "/api/v1/packs").GetAwaiter().GetResult();
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("packs", out var arr)) return res;
+            var cat = Catalog();
+            foreach (var e in arr.EnumerateArray())
+            {
+                long item = e.TryGetProperty("item", out var i) && i.TryGetInt64(out long iv) ? iv : 0;
+                long b = e.TryGetProperty("base", out var be) && be.TryGetInt64(out long bv) ? bv : 0;
+                long t = e.TryGetProperty("today", out var te) && te.TryGetInt64(out long tv) ? tv : 0;
+                if (item <= 0 || b <= 0 || t <= 0) continue;
+                res.Add(new PackPrice { ItemId = item, Name = cat.TryGetValue(item, out var it) ? it.Name : "#" + item, BaseCr = b, TodayCr = t, SeenAt = DateTime.Now, Sources = 1 });
+            }
+        }
+        catch (Exception ex) { LastReadError = ex.Message; }
+        return res;
+    }
+
     // ------------------------------------------------------------ грузы
     public static List<PackCargo> Cargos()
     {
@@ -254,7 +297,7 @@ public static class PacksData
             Cargo = cargo,
             PackagingOverride = packaging ?? cargo.Packaging,
             PackagingPriceOverride = packagingRub ?? cargo.PackagingRub,
-            WorkOverride = workRub ?? cargo.WorkRub,
+            WorkOverride = workRub ?? cargo.WorkOp,
         };
         long ing = 0; string src = "нет данных";
         if (cargo.IngredientId > 0 && prices != null && prices.TryGetValue(cargo.IngredientId, out var pp) && pp.TodayCr > 0)
@@ -263,7 +306,8 @@ public static class PacksData
         { ing = ci.CostCr; src = "каталог (" + ci.CostCr + " ₽)"; }
         row.IngredientRub = ing; row.IngredientSource = src;
         if (inv != null) { row.HavePacks = inv.GetValueOrDefault(cargo.Id); row.HaveIngredient = inv.GetValueOrDefault(cargo.IngredientId); }
-        row.CostRub = ing * Math.Max(0, cargo.Count) + row.PackagingOverride * row.PackagingPriceOverride + cargo.Cord * cargo.CordRub + row.WorkOverride;
+        // ОР — очки работы, не деньги: в денежную себестоимость не входят, показываются отдельно
+        row.CostRub = ing * Math.Max(0, cargo.Count) + row.PackagingOverride * row.PackagingPriceOverride + cargo.Cord * cargo.CordRub;
         if (prices != null && prices.TryGetValue(cargo.Id, out var cp))
         { row.TodayRub = (long)Math.Round(cp.Rub); row.BaseRub = (long)Math.Round(cp.BaseRub); row.TodayFromTraffic = true; }
         if (manualRub != null && manualRub.TryGetValue(cargo.Id, out long m) && m > 0) { row.TodayRub = m; row.TodayFromTraffic = false; }

@@ -388,12 +388,19 @@ namespace FisherLogger
         public NuRodsPiece() { Size = new Size(260, 200); }
         protected override void OnMouseUp(MouseEventArgs e) { if (e.Button == MouseButtons.Left && _hide.Contains(e.Location)) { HideMe?.Invoke(); return; } base.OnMouseUp(e); }
 
+        /// <summary>До 5 последних «тронул наживку» по активным удочкам (свежие — первыми).</summary>
+        public static List<(int Slot, uint Fish, int Weight)> Touched(NuMapData? d)
+            => d == null ? new() : d.Rods.Where(r => r.Active)
+                .SelectMany(r => (r.EmptyRecent.Count > 0 ? r.EmptyRecent : r.EmptyFish).Select(x => (r.Slot, x.fish, x.weight)))
+                .Take(5).ToList();
+
         /// <summary>Height the content needs (rows + who touched the bait).</summary>
         public int ContentHeight(NuMapData? d)
         {
             int rows = Math.Max(1, d?.Rods.Count ?? 0);
-            bool touched = d?.Rods.Any(r => r.Active && r.EmptyFish.Count > 0) == true;
-            return StripH + 8 + rows * 46 + (touched ? 44 : 0) + 6;
+            int touched = Touched(d).Count;
+            int touchedH = touched > 0 ? 10 + 14 + touched * 15 : 0;
+            return StripH + 8 + rows * 46 + touchedH + 6;
         }
 
         public static (string text, Color fg, Color bg) Pill(NuRod r)
@@ -449,20 +456,29 @@ namespace FisherLogger
             }
             // who touched the bait on this cast (s2c 1122: fish and weight that did not hook)
             // UI-02-7: показываем до 5 последних пустых поклёвок (а не только последнюю).
-            var touched = d.Rods.Where(r => r.Active)
-                                .SelectMany(r => (r.EmptyRecent.Count > 0 ? r.EmptyRecent : r.EmptyFish).Select(x => (r.Slot, x.fish, x.weight)))
-                                .Take(5).ToList();
+            // UI-02-9: имя рыбы ужимается многоточием, вес всегда виден справа — раньше строка
+            // обрезалась по краю панели и вес пропадал совсем.
+            var touched = Touched(d);
             if (touched.Count > 0)
             {
-                int boxH = Math.Max(24, 10 + touched.Count * 15);
+                int boxH = 10 + 14 + touched.Count * 15;
                 var box = new Rectangle(8, y, Width - 16, boxH);
                 using (var path = NuTheme.Round(box, 8)) { using var b = new SolidBrush(Color.FromArgb(115, 0x1E, 0x31, 0x3B)); g.FillPath(b, path); }
                 int ly = box.Y + 4;
+                TextRenderer.DrawText(g, "тронули наживку", f, new Rectangle(box.X + 8, ly, box.Width - 16, 14), NuTheme.Muted, TextFormatFlags.NoPadding);
+                ly += 14;
                 foreach (var t in touched)
                 {
-                    string nm = FishName?.Invoke(t.fish) ?? ""; if (nm.Length == 0) nm = "рыба";
-                    TextRenderer.DrawText(g, "Тронул наживку (удочка " + (t.Slot + 1) + "): " + nm.ToLowerInvariant() + " " + t.weight + " г", f,
-                        new Rectangle(box.X + 8, ly, box.Width - 16, 14), NuTheme.Soft, TextFormatFlags.NoPadding);
+                    string nm = FishName?.Invoke(t.Fish) ?? ""; if (nm.Length == 0) nm = "рыба";
+                    string wt = t.Weight + " г";
+                    int right = box.Right - 8;
+                    var wsz = TextRenderer.MeasureText(g, wt, f, Size.Empty, TextFormatFlags.NoPadding);
+                    TextRenderer.DrawText(g, wt, f, new Rectangle(right - wsz.Width, ly, wsz.Width, 14), NuTheme.Text,
+                        TextFormatFlags.NoPadding | TextFormatFlags.Right);
+                    int nameW = Math.Max(10, right - wsz.Width - 6 - (box.X + 8));
+                    TextRenderer.DrawText(g, "У" + (t.Slot + 1) + " · " + nm.ToLowerInvariant(), f,
+                        new Rectangle(box.X + 8, ly, nameW, 14), NuTheme.Soft,
+                        TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
                     ly += 15;
                 }
             }

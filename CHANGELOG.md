@@ -1,5 +1,17 @@
 # Что нового / Changelog
 
+## 1.4.1 — 29.11.2026 — «без мерцания + обмен ценами паков»
+**Русский**
+
+- **Вкладка «Торговые паки» больше не мерцает**: обновление раз в минуту (было каждые 8 с), только когда реально изменился файл захвата; таблица и сноска обновляются **инкрементально**, контролы не пересоздаются.
+- **Обмен ценами паков через сервер**: новый `/api/v1/packs` — любое устройство, открывшее «Продам паки», делится ценами; клиент забирает чужие цены и подмешивает к своим (локальные приоритетнее).
+
+⚠️ **Калькулятор паков — по-прежнему БЕТА.**
+
+**English**
+- **"Trade packs" tab no longer flickers**: refresh once a minute (was 8 s), only when the capture file actually changed; table and footnote update incrementally without recreating controls.
+- **Pack price sharing via server**: new `/api/v1/packs` — every device that opened "Sell packs" shares prices; the client merges prices from other devices.
+
 ## 1.4.0 — 26.11.2026 — «торговые паки (БЕТА)»
 **Русский**
 
