@@ -70,11 +70,31 @@ def init_db():
     CREATE INDEX IF NOT EXISTS ix_req ON requests(install_id, ts);
     CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, install_id TEXT NOT NULL, uid TEXT NOT NULL, kind TEXT NOT NULL, ts INTEGER NOT NULL,
         game_time TEXT, waterbody INTEGER NOT NULL, cx INTEGER, cz INTEGER, bait INTEGER, hook INTEGER, chance REAL,
-        fish INTEGER, weight INTEGER, windex INTEGER, rod INTEGER, received INTEGER NOT NULL, UNIQUE(install_id, uid));
+        fish INTEGER, weight INTEGER, windex INTEGER, rod INTEGER, received INTEGER NOT NULL, leader INTEGER, groundbait INTEGER, depth_cm INTEGER, UNIQUE(install_id, uid));
     CREATE INDEX IF NOT EXISTS ix_ev_spot ON events(waterbody, cx, cz);
     CREATE TABLE IF NOT EXISTS revoked(install_id TEXT PRIMARY KEY, at INTEGER NOT NULL, reason TEXT);
+    CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER);
+    CREATE TABLE IF NOT EXISTS pack_prices(id INTEGER PRIMARY KEY, install_id TEXT NOT NULL, waterbody INTEGER NOT NULL, item_id INTEGER NOT NULL, base_cr INTEGER NOT NULL, today_cr INTEGER NOT NULL, ts INTEGER NOT NULL, received INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS ix_pp ON pack_prices(item_id, received);
     """)
+    for _col in ('leader', 'groundbait', 'depth_cm'):
+        try: c.execute("ALTER TABLE events ADD COLUMN %s INTEGER" % _col)
+        except sqlite3.OperationalError: pass
     c.commit(); c.close()
+
+
+def _migrate_events():
+    """Add optional diagnostic columns to events (idempotent)."""
+    try:
+        c = db()
+        cols = [r[1] for r in c.execute("PRAGMA table_info(events)")]
+        for col, typ in (("client_ms", "INTEGER"), ("ts_src", "TEXT")):
+            if col not in cols:
+                c.execute("ALTER TABLE events ADD COLUMN %s %s" % (col, typ))
+        c.commit()
+        c.close()
+    except Exception:
+        pass
 
 
 def now_ms():
@@ -128,18 +148,78 @@ def check_event(e, now):
     bait, hook = e.get("bait"), e.get("hook")
     if bait is not None and not isinstance(bait, int): return None, "bait"
     if hook is not None and not isinstance(hook, int): return None, "hook"
-    return (uid, kind, ts, gt, wb, cx, cz, bait, hook, ch, fish, w, wi, rod), None
+    leader, gb, dep = e.get("leader"), e.get("groundbait"), e.get("depth_cm")
+    if leader is not None and not isinstance(leader, int): return None, "leader"
+    if gb is not None and not isinstance(gb, int): return None, "groundbait"
+    if dep is not None and (not isinstance(dep, int) or dep < 0 or dep > 100000): return None, "depth_cm"
+    cms = e.get("client_ms")
+    if cms is not None and (not isinstance(cms, int) or cms <= 0): return None, "client_ms"
+    tsrc = e.get("ts_src")
+    if tsrc is not None and (not isinstance(tsrc, str) or len(tsrc) > 16): return None, "ts_src"
+    return (uid, kind, ts, gt, wb, cx, cz, bait, hook, ch, fish, w, wi, rod, leader, gb, dep, cms, tsrc), None
 
 
-def burst_ok(rows):
-    """Per rod at most one bite/catch every 6 s (the game checks a rod about every 8 s)."""
+GAME_CLOCK_FRESH_MS = 15 * 60 * 1000   # game clock trusted only this long after last update
+
+
+def _meta_get(k):
+    try:
+        c = db()
+        r = c.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+        c.close()
+        if r is not None:
+            try: return int(r[0])
+            except Exception: return None
+    except Exception:
+        pass
+    return None
+
+
+def _meta_set(k, v):
+    try:
+        c = db()
+        c.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, int(v)))
+        c.commit()
+        c.close()
+    except Exception:
+        pass
+
+
+def game_now():
+    """Current GAME time in ms. Advances with the wall clock from the last accepted event."""
+    now = now_ms()
+    gn = _meta_get("game_now_ms")
+    gr = _meta_get("game_now_real_ms")
+    if isinstance(gn, int) and isinstance(gr, int) and gn > 0 and gr > 0 and 0 <= now - gr <= GAME_CLOCK_FRESH_MS:
+        return gn + (now - gr)
+    return now
+
+
+def bump_game_now(ts_max):
+    """Remember the newest accepted GAME timestamp as the server game clock."""
+    if not isinstance(ts_max, int) or ts_max <= 0:
+        return
+    now = now_ms()
+    gn = _meta_get("game_now_ms")
+    if not isinstance(gn, int) or ts_max > gn:
+        _meta_set("game_now_ms", ts_max)
+    _meta_set("game_now_real_ms", now)
+
+
+def burst_bad(rows):
+    """Indexes of events that violate the per-rod 6 s rule (the earlier one is kept)."""
+    bad = set()
     last = {}
-    for r in sorted(rows, key=lambda r: r[2]):
-        if r[1] == "empty_bite": continue
+    for i in sorted(range(len(rows)), key=lambda i: rows[i][2]):
+        r = rows[i]
+        if r[1] == "empty_bite":
+            continue
         k = r[13]
-        if k in last and r[2] - last[k] < 6000: return False
+        if k in last and r[2] - last[k] < 6000:
+            bad.add(i)
+            continue
         last[k] = r[2]
-    return True
+    return bad
 
 
 class H(BaseHTTPRequestHandler):
@@ -165,7 +245,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/api/v1/health":
-            return self.send(200, {"ok": True, "v": 1, "server_time": now_ms()})
+            return self.send(200, {"ok": True, "v": 1, "server_time": now_ms(), "game_now_ms": game_now()})
         if u.path == "/api/v1/spots":
             q = parse_qs(u.query)
             try: wb = int(q.get("waterbody", [""])[0])
@@ -174,13 +254,18 @@ class H(BaseHTTPRequestHandler):
             c = db()
             sql = ("SELECT e.cx, e.cz, e.fish, count(*) n, count(DISTINCT e.install_id) k, max(e.windex) FROM events e JOIN installs i ON i.install_id=e.install_id "
                    "WHERE e.waterbody=? AND e.cx IS NOT NULL AND e.kind IN ('bite','catch') AND i.status='trusted' AND e.ts>?")
-            args = [wb, now_ms() - 30 * 24 * 3600 * 1000]
+            args = [wb, game_now() - 30 * 24 * 3600 * 1000]
             if fish:
                 sql += " AND e.fish=?"; args.append(int(fish))
             sql += " GROUP BY e.cx, e.cz, e.fish HAVING k>=? ORDER BY n DESC LIMIT 2000"; args.append(CONSENSUS)
             rows = c.execute(sql, args).fetchall(); c.close()
             return self.send(200, {"waterbody": wb, "consensus": CONSENSUS, "spots": [{"cell": [r[0], r[1]], "fish": r[2], "bites": r[3], "installs": r[4], "max_windex": r[5]} for r in rows]})
 
+        if u.path == "/api/v1/packs":
+            c = db()
+            rows = c.execute("SELECT p.item_id, p.base_cr, p.today_cr, p.received FROM pack_prices p JOIN (SELECT item_id, MAX(received) mx FROM pack_prices GROUP BY item_id) m ON m.item_id=p.item_id AND m.mx=p.received").fetchall()
+            c.close()
+            return self.send(200, {"packs": [{"item": r[0], "base": r[1], "today": r[2], "ts": r[3]} for r in rows]})
         if u.path == "/api/v1/catches":
             q = parse_qs(u.query)
             try: wb = int(q.get("waterbody", [""])[0])
@@ -189,14 +274,17 @@ class H(BaseHTTPRequestHandler):
             try: days = max(1, min(365, int(q.get("days", ["30"])[0] or "30")))
             except ValueError: days = 30
             c = db()
-            sql = ("SELECT e.cx, e.cz, e.fish, e.weight, e.kind, e.ts, i.status, e.windex, e.received FROM events e JOIN installs i ON i.install_id=e.install_id "
+            sql = ("SELECT e.cx, e.cz, e.fish, e.weight, e.kind, e.ts, i.status, e.windex, e.received, e.chance, e.bait, e.hook, e.leader, e.groundbait, e.depth_cm FROM events e JOIN installs i ON i.install_id=e.install_id "
                    "WHERE e.waterbody=? AND e.cx IS NOT NULL AND e.kind IN ('bite','catch') AND e.ts>?")
-            args = [wb, now_ms() - days * 24 * 3600 * 1000]
+            args = [wb, game_now() - days * 24 * 3600 * 1000]
             if fish:
                 sql += " AND e.fish=?"; args.append(int(fish))
+            ex = q.get("exclude_install", [None])[0]
+            if ex:
+                sql += " AND e.install_id != ?"; args.append(ex)
             sql += " ORDER BY e.ts DESC LIMIT 5000"
             rows = c.execute(sql, args).fetchall(); c.close()
-            return self.send(200, {"waterbody": wb, "days": days, "catches": [{"cell": [r[0], r[1]], "fish": r[2], "weight": r[3], "kind": r[4], "ts": r[5], "status": r[6], "windex": r[7], "server_ts": r[8]} for r in rows]})
+            return self.send(200, {"waterbody": wb, "days": days, "catches": [{"cell": [r[0], r[1]], "fish": r[2], "weight": r[3], "kind": r[4], "ts": r[5], "status": r[6], "windex": r[7], "server_ts": r[8], "chance": r[9], "bait": r[10], "hook": r[11], "leader": r[12], "groundbait": r[13], "depth_cm": r[14]} for r in rows]})
         self.send(404, {"error": "not_found"})
 
     def do_POST(self):
@@ -205,6 +293,7 @@ class H(BaseHTTPRequestHandler):
         if raw is None: return self.send(413, {"error": "body_size"})
         if u.path == "/api/v1/register": return self.register(raw)
         if u.path == "/api/v1/submit": return self.submit(raw)
+        if u.path == "/api/v1/packs": return self.submit_packs(raw)
         self.send(404, {"error": "not_found"})
 
     def register(self, raw):
@@ -230,6 +319,51 @@ class H(BaseHTTPRequestHandler):
                 status = row[0]
             c.close()
         self.send(200, {"install_id": iid, "status": status, "server_time": now_ms()})
+
+    def submit_packs(self, raw):
+        """PACKS-07: приём цен паков от любого устройства (та же подпись, что у submit)."""
+        h = self.headers
+        iid, ts, nonce, sig = h.get("X-AFO-Id", ""), h.get("X-AFO-Ts", ""), h.get("X-AFO-Nonce", ""), h.get("X-AFO-Sig", "")
+        try:
+            ts_i = int(ts); sig_b = base64.b64decode(sig, validate=True)
+        except Exception:
+            return self.send(401, {"error": "auth_headers"})
+        now = now_ms()
+        if abs(now - ts_i) > CLOCK_SKEW_MS: return self.send(401, {"error": "clock"})
+        if not (16 <= len(nonce) <= 64): return self.send(401, {"error": "nonce"})
+        c = db()
+        try:
+            if c.execute("SELECT 1 FROM revoked WHERE install_id=?", (iid,)).fetchone(): return self.send(403, {"error": "revoked"})
+            row = c.execute("SELECT pubkey FROM installs WHERE install_id=?", (iid,)).fetchone()
+            if row is None: return self.send(401, {"error": "unknown_install"})
+            msg = ("POST\n/api/v1/packs\n%s\n%s\n%s" % (ts, nonce, hashlib.sha256(raw).hexdigest())).encode()
+            if not verify(row[0], msg, sig_b): return self.send(401, {"error": "signature"})
+            try:
+                c.execute("INSERT INTO nonces VALUES(?,?,?)", (iid, nonce, now))
+            except sqlite3.IntegrityError:
+                return self.send(409, {"error": "replay"})
+            try:
+                packs = json.loads(raw)["packs"]
+                if not isinstance(packs, list) or len(packs) > 500: raise ValueError
+            except Exception:
+                return self.send(400, {"error": "payload"})
+            acc = 0
+            for e in packs:
+                try:
+                    item = int(e["item"]); base = int(e["base"]); today = int(e["today"])
+                    if item <= 0 or base <= 0 or today <= 0: continue
+                    if base > 100000000 or today > 100000000: continue
+                    wb = int(e.get("waterbody") or 0)
+                    ts_e = int(e.get("ts") or now)
+                    c.execute("INSERT INTO pack_prices(install_id,waterbody,item_id,base_cr,today_cr,ts,received) VALUES(?,?,?,?,?,?,?)",
+                              (iid, wb, item, base, today, ts_e, now))
+                    acc += 1
+                except Exception:
+                    pass
+            c.commit()
+            self.send(200, {"accepted": acc})
+        finally:
+            c.close()
 
     def submit(self, raw):
         h = self.headers
@@ -263,16 +397,25 @@ class H(BaseHTTPRequestHandler):
             if day + len(events) > MAX_EVENTS_PER_DAY: c.commit(); return self.send(429, {"error": "daily_limit"})
             ok, reasons = [], {}
             for e in events:
-                r, why = check_event(e, now)
+                r, why = check_event(e, game_now())
                 if r: ok.append(r)
                 else: reasons[why] = reasons.get(why, 0) + 1
-            if ok and not burst_ok(ok):
-                reasons["too_frequent"] = len(ok); ok = []
+            if ok:
+                bad_idx = burst_bad(ok)
+                if bad_idx:
+                    reasons["too_frequent"] = len(bad_idx)
+                    ok = [r for j, r in enumerate(ok) if j not in bad_idx]
             acc = 0
             for r in ok:
-                cur = c.execute("INSERT OR IGNORE INTO events(install_id,uid,kind,ts,game_time,waterbody,cx,cz,bait,hook,chance,fish,weight,windex,rod,received) "
-                                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (iid,) + r + (now,))
+                cur = c.execute("INSERT OR IGNORE INTO events(install_id,uid,kind,ts,game_time,waterbody,cx,cz,bait,hook,chance,fish,weight,windex,rod,received,leader,groundbait,depth_cm,client_ms,ts_src) "
+                                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (iid,) + r[:14] + (now,) + r[14:])
                 acc += cur.rowcount
+            if ok:
+                try:
+                    c.execute("INSERT INTO meta(k,v) VALUES('game_now_ms',?) ON CONFLICT(k) DO UPDATE SET v=MAX(meta.v, excluded.v)", (max(r[2] for r in ok),))
+                    c.execute("INSERT INTO meta(k,v) VALUES('game_now_real_ms',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (now,))
+                except Exception:
+                    pass
             bad = sum(reasons.values())
             c.execute("INSERT INTO requests VALUES(?,?,?)", (iid, now, len(events)))
             c.execute("UPDATE installs SET valid=valid+?, invalid=invalid+?, last_seen=? WHERE install_id=?", (acc, bad, int(time.time()), iid))
@@ -306,6 +449,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         admin(sys.argv[1:]); sys.exit(0)
     init_db()
+    _migrate_events()
     srv = ThreadingHTTPServer((HOST, PORT), H)
     srv.daemon_threads = True
     print("AFO server on %s:%d" % (HOST, PORT), flush=True)

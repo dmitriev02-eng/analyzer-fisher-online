@@ -84,7 +84,13 @@ namespace FisherLogger
             if (loc == null) return null;
             var e = new Dictionary<string, object?>
             {
-                ["uid"] = uid, ["kind"] = kind, ["ts"] = new DateTimeOffset(local.ToUniversalTime()).ToUnixTimeMilliseconds(), ["waterbody"] = (int)loc.Value,
+                // TIMESYNC-01: ts = ИГРОВОЕ (серверное) время события, а не часы устройства —
+                // local + off (смещение игрового сервера), иначе кривые часы ПК ломают таймлайн.
+                ["uid"] = uid, ["kind"] = kind,
+                ["ts"] = new DateTimeOffset((local + (off ?? TimeSpan.Zero)).ToUniversalTime()).ToUnixTimeMilliseconds(),
+                ["client_ms"] = new DateTimeOffset(local.ToUniversalTime()).ToUnixTimeMilliseconds(),   // часы устройства, только диагностика
+                ["ts_src"] = off.HasValue ? "game" : "local",
+                ["waterbody"] = (int)loc.Value,
                 ["fish"] = fish.HasValue ? (int)fish.Value : null, ["weight"] = weight, ["windex"] = windex, ["rod"] = rod,
                 ["bait"] = bait, ["hook"] = hook, ["chance"] = chance.HasValue ? Math.Round(chance.Value, 3) : null,
                 ["leader"] = leader, ["groundbait"] = groundbait, ["depth_cm"] = depthCm   // UX-MERGE: сервер хранит всё

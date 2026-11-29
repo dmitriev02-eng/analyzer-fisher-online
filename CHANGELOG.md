@@ -1,5 +1,21 @@
 # Что нового / Changelog
 
+## 1.4.3 — 29.11.2026 — «единое игровое время»
+**Русский**
+
+- **Время событий теперь игровое, а не с часов устройства.** Клиент отправляет `ts` = время игрового сервера (`local + смещение`, которое он и так отслеживал), плюс диагностические `client_ms` (часы устройства) и `ts_src` (`game` / `local`). Кривые часы ПК больше не ломают таймлайн.
+- **Сервер переведён на игровые часы.** Появилась таблица `meta` с `game_now_ms`: сервер продолжает игровое время от последнего принятого события и считает окна `/spots` и `/catches` от него (а не от реальных часов). `/api/v1/health` отдаёт `game_now_ms` для синхронизации клиентов.
+- **Исправлен сдвиг полей при записи событий.** В `events` значения были смещены: `received` получал id лидера, `leader` — groundbait, `groundbait` — глубину, а **время приёма уезжало в `depth_cm`**. Исправлено, 1837 исторических записей восстановлены.
+- **Поздняя отправка безопасна.** Событие, отправленное через 5 минут или через часы, попадает в свой игровой момент; проверка «слишком часто» теперь отбрасывает только нарушающие события, а не весь батч.
+
+⚠️ **Калькулятор паков — по-прежнему БЕТА.**
+
+**English**
+- Event time is now the game server time: the client sends `ts` from the game-clock offset plus `client_ms` / `ts_src` diagnostics, so a wrong PC clock can no longer corrupt the timeline.
+- The server keeps its own game clock (`meta.game_now_ms`); `/spots` and `/catches` windows use it and `/api/v1/health` exposes `game_now_ms`.
+- Fixed an events INSERT column shift (`received`/`leader`/`groundbait`/`depth_cm`); 1837 historical rows repaired.
+- Late uploads are safe; the burst check now drops only offending events instead of the whole batch.
+
 ## 🔴 1.4.2 — 29.11.2026 — ВАЖНОЕ ОБНОВЛЕНИЕ
 **Русский**
 
