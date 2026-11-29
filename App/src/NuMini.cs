@@ -299,17 +299,19 @@ namespace FisherLogger
                 // bite circles of one tackle (the rod chosen on the big map, else the first rod in the water)
                 int? slot = RodSlot?.Invoke();
                 var rod = slot is int s0 ? d.Rods.FirstOrDefault(r => r.Slot == s0) : d.Rods.FirstOrDefault(r => r.Active && !r.Spinning) ?? d.Rods.FirstOrDefault(r => !r.Spinning);
-                var spots = NuMapView.Filter(d.Spots, MinLevel?.Invoke() ?? 0, rod?.Tackle);
-                float r12 = (float)Math.Clamp(ChanceSpots.MergeM * scale, 10, 30);   // never below the 9-px hide limit of Place()
-                var (placed, _) = NuMapView.Place(spots.Select(sp => (sp, W2S(sp.X, sp.Z, cx, cz, scale, map), r12))
-                    .Where(q => q.Item2.X > map.X - 30 && q.Item2.Y > map.Y - 30 && q.Item2.X < map.Right + 30 && q.Item2.Y < map.Bottom + 30));
+                // BUGFIX-03: все круги клёва сразу — без фильтра по одной снасти и без «прятания» перекрывающихся
+                // (раньше Place() скрывал всё, кроме одного, и круг «прыгал» с точки на точку)
+                var spots = NuMapView.Filter(d.Spots, MinLevel?.Invoke() ?? 0, null);
+                float r12 = (float)Math.Clamp(ChanceSpots.MergeM * scale, 6, 14);
                 using var fl = NuTheme.F(7.5f, FontStyle.Bold);
-                foreach (var c in placed.OrderBy(c => c.Spot.Level))
+                foreach (var sp in spots.OrderBy(c => c.Level))
                 {
-                    var col = NuMapView.LevelColor(c.Spot.Level); double fresh = Math.Clamp(1 - c.Spot.AgeMin / ChanceSpots.MaxAgeMin, 0.4, 1);
-                    using (var b = new SolidBrush(Color.FromArgb((int)(55 * fresh), col))) g.FillEllipse(b, c.C.X - c.R, c.C.Y - c.R, 2 * c.R, 2 * c.R);
-                    using (var pn = new Pen(Color.FromArgb((int)(255 * fresh), col), 1.8f)) g.DrawEllipse(pn, c.C.X - c.R, c.C.Y - c.R, 2 * c.R, 2 * c.R);
-                    if (c.R >= 12 && c.Spot.Level != 1 || c.R >= 16) Outlined(g, NuMapView.LevelLabel(c.Spot), fl, new PointF(c.C.X, c.C.Y - 6), c.Spot.Level == 2 ? Color.FromArgb(0xFF, 0xE2, 0xCC) : NuTheme.Text, true);
+                    var pt = W2S(sp.X, sp.Z, cx, cz, scale, map);
+                    if (pt.X < map.X - 30 || pt.Y < map.Y - 30 || pt.X > map.Right + 30 || pt.Y > map.Bottom + 30) continue;
+                    var col = NuMapView.LevelColor(sp.Level); double fresh = Math.Clamp(1 - sp.AgeMin / ChanceSpots.MaxAgeMin, 0.4, 1);
+                    using (var b = new SolidBrush(Color.FromArgb((int)(45 * fresh), col))) g.FillEllipse(b, pt.X - r12, pt.Y - r12, 2 * r12, 2 * r12);
+                    using (var pn = new Pen(Color.FromArgb((int)(220 * fresh), col), 1.4f)) g.DrawEllipse(pn, pt.X - r12, pt.Y - r12, 2 * r12, 2 * r12);
+                    if (sp.Level == 2) Outlined(g, NuMapView.LevelLabel(sp), fl, new PointF(pt.X, pt.Y - 6), Color.FromArgb(0xFF, 0xE2, 0xCC), true);
                 }
                 // bait in the water
                 foreach (var k in d.Casts.Where(k => k.Active))
@@ -388,11 +390,22 @@ namespace FisherLogger
         public NuRodsPiece() { Size = new Size(260, 200); }
         protected override void OnMouseUp(MouseEventArgs e) { if (e.Button == MouseButtons.Left && _hide.Contains(e.Location)) { HideMe?.Invoke(); return; } base.OnMouseUp(e); }
 
-        /// <summary>До 5 последних «тронул наживку» по активным удочкам (свежие — первыми).</summary>
+        /// <summary>До 5 последних «тронул наживку» по ВСЕМ удочкам (свежие — первыми).</summary>
         public static List<(int Slot, uint Fish, int Weight)> Touched(NuMapData? d)
-            => d == null ? new() : d.Rods.Where(r => r.Active)
-                .SelectMany(r => (r.EmptyRecent.Count > 0 ? r.EmptyRecent : r.EmptyFish).Select(x => (r.Slot, x.fish, x.weight)))
-                .Take(5).ToList();
+        {
+            if (d == null) return new();
+            // BUGFIX: раньше Take(5) шёл сразу после SelectMany по удочкам, отсортированным по слоту, —
+            // список заполняла только первая удочка, и все строки были «У1». Теперь — общий топ-5 по времени.
+            var all = new List<(int slot, uint fish, int weight, DateTime at)>();
+            foreach (var r in d.Rods)
+            {
+                if (r.EmptyRecent.Count > 0)
+                    foreach (var x in r.EmptyRecent) all.Add((r.Slot, x.fish, x.weight, x.at));
+                else
+                    foreach (var x in r.EmptyFish) all.Add((r.Slot, x.fish, x.weight, DateTime.MinValue));
+            }
+            return all.OrderByDescending(x => x.at).Take(5).Select(x => (x.slot, x.fish, x.weight)).ToList();
+        }
 
         /// <summary>Height the content needs (rows + who touched the bait).</summary>
         public int ContentHeight(NuMapData? d)

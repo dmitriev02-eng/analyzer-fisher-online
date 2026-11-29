@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -212,6 +212,16 @@ namespace FisherLogger
                     }
             }
             if (casts.Count == 0) return snap;
+            // BUGFIX-03: авторитетный номер удочки — casts.rod_index (в server_checks он может отсутствовать или быть NULL -> 0)
+            var rodByCast = new Dictionary<long, int>();
+            try
+            {
+                using var qr = new SqliteCommand("SELECT id, rod_index FROM casts WHERE timestamp >= $f AND rod_index IS NOT NULL", c);
+                qr.Parameters.AddWithValue("$f", from.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+                using var rr = qr.ExecuteReader();
+                while (rr.Read()) rodByCast[rr.GetInt64(0)] = (int)rr.GetInt64(1);
+            }
+            catch { }
             var ev = new Dictionary<long, List<string>>();
             using (var q = new SqliteCommand("SELECT cast_id, event_type FROM cast_events WHERE cast_id IN (" + string.Join(",", casts.Keys) + ") AND event_type IN ('bite','empty_bite','catch','hook') AND timestamp <= $n", c))
             {
@@ -248,6 +258,32 @@ namespace FisherLogger
                     if (!emptyAll.TryGetValue(id, out var ea)) emptyAll[id] = ea = new();
                     ea.Add(new EmptyBite { Fish = fid, Weight = w, Windex = r.IsDBNull(3) ? null : (int)r.GetInt64(3),
                                            At = DateTime.TryParse(r.IsDBNull(4) ? "" : r.GetString(4), CultureInfo.InvariantCulture, DateTimeStyles.None, out var at) ? at : DateTime.MinValue });
+                }
+            }
+            catch { }
+            // BUGFIX-02: пустые поклёвки по КАЖДОЙ удочке напрямую из cast_events JOIN casts (rod_index),
+            // не завися от того, попал ли заброс в server_checks (иначе у удочек 2/3 история была пустой).
+            var emptyByRod = new Dictionary<int, List<EmptyBite>>();
+            try
+            {
+                using var q2 = new SqliteCommand("SELECT cs.rod_index, ce.fish_lang_id, ce.weight, ce.windex, ce.timestamp " +
+                                                 "FROM cast_events ce JOIN casts cs ON cs.id = ce.cast_id " +
+                                                 "WHERE ce.event_type = 'empty_bite' AND cs.timestamp >= $f AND ce.timestamp <= $n", c);
+                q2.Parameters.AddWithValue("$f", from.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+                q2.Parameters.AddWithValue("$n", nowS);
+                using var r2 = q2.ExecuteReader();
+                while (r2.Read())
+                {
+                    int ri = r2.IsDBNull(0) ? -1 : (int)r2.GetInt64(0);
+                    if (ri < 0) continue;
+                    if (!emptyByRod.TryGetValue(ri, out var lst)) emptyByRod[ri] = lst = new();
+                    lst.Add(new EmptyBite
+                    {
+                        Fish = r2.IsDBNull(1) ? 0u : (uint)r2.GetInt64(1),
+                        Weight = r2.IsDBNull(2) ? 0 : (int)r2.GetInt64(2),
+                        Windex = r2.IsDBNull(3) ? null : (int)r2.GetInt64(3),
+                        At = DateTime.TryParse(r2.IsDBNull(4) ? "" : r2.GetString(4), CultureInfo.InvariantCulture, DateTimeStyles.None, out var at2) ? at2 : DateTime.MinValue
+                    });
                 }
             }
             catch { }
@@ -296,9 +332,11 @@ namespace FisherLogger
                 uint? Water(long? sp) => sp is long s ? BiteAnalytics.WaterFromSpawn(s, new Dictionary<long, uint>()) ?? (uint)s : null;
                 var curWater = Water(cur.Value.loc);
                 if (curWater.HasValue) all = all.Where(kv => Water(kv.Value.loc) is not uint w || w == curWater).ToList();
+                // BUGFIX-03: номер удочки берём из casts (авторитетно), server_checks — только запасной вариант
+                int slot = rodByCast.TryGetValue(cur.Key, out int rt) ? rt : cur.Value.slot;
                 var rod = new CoachRod
                 {
-                    RodUid = g.Key, Slot = cur.Value.slot, RodCode = cur.Value.code, CastId = cur.Key,
+                    RodUid = g.Key, Slot = slot, RodCode = cur.Value.code, CastId = cur.Key,
                     CastStart = cur.Value.first, LastTick = cur.Value.last, Casts = all.Count
                 };
                 // OVERLAY-04: в воде — проверки сервера идут (раз в ~8 с; при вываживании другой удочки пропуски до ~55 с) или эта удочка вываживается
@@ -308,9 +346,14 @@ namespace FisherLogger
                 foreach (var kv in all)
                     if (ev.TryGetValue(kv.Key, out var l)) { rod.Bites += l.Count(x => x == "bite"); rod.Empty += l.Count(x => x == "empty_bite"); rod.Caught += l.Count(x => x == "catch"); }
                 if (ev.TryGetValue(cur.Key, out var cl)) { rod.CastBites = cl.Count(x => x == "bite"); rod.CastEmpty = cl.Count(x => x == "empty_bite"); }
-                if (emptyBy.TryGetValue(cur.Key, out var efl)) rod.EmptyFish = efl;
-                rod.RecentEmpty = all.SelectMany(kv => emptyAll.TryGetValue(kv.Key, out var ea) ? ea : new List<EmptyBite>())
-                                     .OrderByDescending(x => x.At).Take(Math.Clamp(EmptyListSize, 1, 10)).ToList();   // FEAT-06
+                // BUGFIX-02: берём историю пустых поклёвок по rod_index этой удочки
+                if (emptyByRod.TryGetValue(slot, out var rodEmpties))
+                    rod.RecentEmpty = rodEmpties.OrderByDescending(x => x.At).Take(Math.Clamp(EmptyListSize, 1, 10)).ToList();
+                else
+                    rod.RecentEmpty = all.SelectMany(kv => emptyAll.TryGetValue(kv.Key, out var ea) ? ea : new List<EmptyBite>())
+                                         .OrderByDescending(x => x.At).Take(Math.Clamp(EmptyListSize, 1, 10)).ToList();   // FEAT-06
+                // BUGFIX: на КАЖДОЙ удочке — 5 последних пустых поклёвок именно этой удочки
+                rod.EmptyFish = rod.RecentEmpty.Select(x => (x.Fish, x.Weight)).Take(5).ToList();
                 if (tk.TryGetValue(cur.Key, out var t)) { rod.Hook = t.hook; rod.HookPar = t.hookPar; rod.Bait = t.bait; }
                 rod.Setup = SetupOf(cur.Key, cur.Value.code);
                 rod.Water = curWater;

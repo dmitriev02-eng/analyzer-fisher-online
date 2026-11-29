@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
@@ -190,7 +190,9 @@ namespace FisherLogger
             _chips.SuspendLayout();
             _chips.Controls.Clear(); _chipButtons.Clear();
             int sel = _species.SelectedIndex;
-            for (int i = 0; i < _species.Items.Count && i < 8; i++)
+            // BUGFIX-05: раньше стоял жёсткий лимит 8 чипов (1 «Все рыбы» + 7 рыб) — на богатых водоёмах
+            // большинство видов обрезалось. Теперь показываем все виды этого водоёма (по вашим уловам).
+            for (int i = 0; i < _species.Items.Count; i++)
             {
                 if (_species.Items[i] is not SpeciesItem si) continue;
                 int idx = i;
