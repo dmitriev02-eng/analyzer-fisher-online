@@ -261,12 +261,12 @@ namespace FisherLogger
                 }
             }
             catch { }
-            // BUGFIX-02: пустые поклёвки по КАЖДОЙ удочке напрямую из cast_events JOIN casts (rod_index),
-            // не завися от того, попал ли заброс в server_checks (иначе у удочек 2/3 история была пустой).
-            var emptyByRod = new Dictionary<int, List<EmptyBite>>();
+            // UX-RESET: пустые поклёвки привязаны к КОНКРЕТНОЙ удочке (rod_uid), а не к номеру слота:
+            // сменил удочку в том же слоте — её старые пустые поклёвки сбрасываются, у остальных остаются.
+            var emptyByRod = new Dictionary<(int slot, long uid), List<EmptyBite>>();
             try
             {
-                using var q2 = new SqliteCommand("SELECT cs.rod_index, ce.fish_lang_id, ce.weight, ce.windex, ce.timestamp " +
+                using var q2 = new SqliteCommand("SELECT cs.rod_index, ce.cast_id, ce.fish_lang_id, ce.weight, ce.windex, ce.timestamp " +
                                                  "FROM cast_events ce JOIN casts cs ON cs.id = ce.cast_id " +
                                                  "WHERE ce.event_type = 'empty_bite' AND cs.timestamp >= $f AND ce.timestamp <= $n", c);
                 q2.Parameters.AddWithValue("$f", from.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
@@ -276,13 +276,16 @@ namespace FisherLogger
                 {
                     int ri = r2.IsDBNull(0) ? -1 : (int)r2.GetInt64(0);
                     if (ri < 0) continue;
-                    if (!emptyByRod.TryGetValue(ri, out var lst)) emptyByRod[ri] = lst = new();
+                    long cid = r2.IsDBNull(1) ? 0 : r2.GetInt64(1);
+                    if (!casts.TryGetValue(cid, out var cv)) continue;   // удочка этого заброса неизвестна — чужое не приписываем
+                    var key = (ri, cv.rod);
+                    if (!emptyByRod.TryGetValue(key, out var lst)) emptyByRod[key] = lst = new();
                     lst.Add(new EmptyBite
                     {
-                        Fish = r2.IsDBNull(1) ? 0u : (uint)r2.GetInt64(1),
-                        Weight = r2.IsDBNull(2) ? 0 : (int)r2.GetInt64(2),
-                        Windex = r2.IsDBNull(3) ? null : (int)r2.GetInt64(3),
-                        At = DateTime.TryParse(r2.IsDBNull(4) ? "" : r2.GetString(4), CultureInfo.InvariantCulture, DateTimeStyles.None, out var at2) ? at2 : DateTime.MinValue
+                        Fish = r2.IsDBNull(2) ? 0u : (uint)r2.GetInt64(2),
+                        Weight = r2.IsDBNull(3) ? 0 : (int)r2.GetInt64(3),
+                        Windex = r2.IsDBNull(4) ? null : (int)r2.GetInt64(4),
+                        At = DateTime.TryParse(r2.IsDBNull(5) ? "" : r2.GetString(5), CultureInfo.InvariantCulture, DateTimeStyles.None, out var at2) ? at2 : DateTime.MinValue
                     });
                 }
             }
@@ -346,11 +349,12 @@ namespace FisherLogger
                 foreach (var kv in all)
                     if (ev.TryGetValue(kv.Key, out var l)) { rod.Bites += l.Count(x => x == "bite"); rod.Empty += l.Count(x => x == "empty_bite"); rod.Caught += l.Count(x => x == "catch"); }
                 if (ev.TryGetValue(cur.Key, out var cl)) { rod.CastBites = cl.Count(x => x == "bite"); rod.CastEmpty = cl.Count(x => x == "empty_bite"); }
-                // BUGFIX-02: берём историю пустых поклёвок по rod_index этой удочки
-                if (emptyByRod.TryGetValue(slot, out var rodEmpties))
-                    rod.RecentEmpty = rodEmpties.OrderByDescending(x => x.At).Take(Math.Clamp(EmptyListSize, 1, 10)).ToList();
+                // UX-RESET: берём пустые поклёвки ТОЛЬКО этой удочки (rod_uid + слот) и только после запуска приложения
+                if (emptyByRod.TryGetValue((slot, g.Key), out var rodEmpties))
+                    rod.RecentEmpty = rodEmpties.Where(x => x.At >= StartedAt).OrderByDescending(x => x.At).Take(Math.Clamp(EmptyListSize, 1, 10)).ToList();
                 else
                     rod.RecentEmpty = all.SelectMany(kv => emptyAll.TryGetValue(kv.Key, out var ea) ? ea : new List<EmptyBite>())
+                                         .Where(x => x.At >= StartedAt)
                                          .OrderByDescending(x => x.At).Take(Math.Clamp(EmptyListSize, 1, 10)).ToList();   // FEAT-06
                 // BUGFIX: на КАЖДОЙ удочке — 5 последних пустых поклёвок именно этой удочки
                 rod.EmptyFish = rod.RecentEmpty.Select(x => (x.Fish, x.Weight)).Take(5).ToList();
@@ -493,6 +497,9 @@ namespace FisherLogger
         }
 
         /// <summary>FEAT-06: сколько последних пустых поклёвок показывать по каждой удочке (1–10; из настроек «Вид»).</summary>
+        /// <summary>UX-RESET: пустые поклёвки не переживают перезапуск приложения — считаем только после старта.</summary>
+        public static readonly DateTime StartedAt = DateTime.Now;
+
         public static int EmptyListSize { get; set; } = 5;
 
         /// <summary>FEAT-06: «Лещ белый 0,39 кг · хороший».</summary>

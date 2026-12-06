@@ -72,14 +72,18 @@ namespace FisherLogger
         }
 
         /// <summary>UX-MERGE: уловы других устройств — в журнал/статистику как свои (те же строки, дедуп).</summary>
+        /// <summary>Диагностика MERGE-DBG: сколько записей пришло с сервера и сколько добавлено (по водоёмам).</summary>
+        public static string LastMergeLog = "";
+
         public static void MergeServer(NuStatsData d, uint? loc, Func<uint?, string>? locName, Func<uint, string>? fishName, Func<long, string>? itemName = null)
         {
             if (!loc.HasValue) return;
             System.Collections.Generic.List<AfoCatch> list;
-            try { list = AfoCatches.Fetch(loc.Value); } catch { return; }
-            if (list.Count == 0) return;
+            try { list = AfoCatches.Fetch(loc.Value); }
+            catch (Exception ex) { LastMergeLog += " wb" + loc + ":ERR(" + ex.Message + ")"; return; }
+            if (list.Count == 0) { LastMergeLog += " wb" + loc + ":0"; return; }
             var t = MapGridCoordinates.For(loc);
-            if (t == null || !t.HasTransform) return;
+            if (t == null || !t.HasTransform) { LastMergeLog += " wb" + loc + ":#" + list.Count + "/noGrid"; return; }
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var r in d.Catches)
                 if (r.X.HasValue && r.Z.HasValue && MapGridCoordinates.ToGrid(loc, r.X.Value, r.Z.Value) is { } gg)
@@ -109,6 +113,7 @@ namespace FisherLogger
                     Cell = m.CX + ":" + m.CZ
                 });
             }
+            LastMergeLog += " wb" + loc + ":" + list.Count + "/" + seq;
         }
 
         public static NuStatsData Load(string db, PacketDeepParser? parser, Func<uint?, string>? locName)
@@ -540,6 +545,8 @@ namespace FisherLogger
         public Func<NuStatsData>? Loader;
         public Action<NuCatchRow>? ShowOnMap;
         public Action? OpenLegacyJournal;
+        /// <summary>MERGE-DBG: диагностический лог панели (подключается в Form1.NuShell).</summary>
+        public Action<string>? Log;
         /// <summary>ui01_review3 #7: id of a fish by its name (game reference), so bites of a fish whose catches have no id still count.</summary>
         public Func<string, uint?>? FishIdByName;
         public NuFilter Filter { get; } = new();
@@ -738,6 +745,9 @@ namespace FisherLogger
             _body.Controls.Clear();
             if (d == null) { _body.ResumeLayout(); return; }
             var catches = d.Catches.Where(c => Filter.Ok(c, now)).ToList();
+            Log?.Invoke("[JOURNAL] total=" + d.Catches.Count + " filtered=" + catches.Count + " period=" + Filter.Period
+                        + " water=" + (Filter.Water.HasValue ? Filter.Water.Value.ToString() : "all")
+                        + " journalMode=" + JournalMode + " from=" + (Filter.From(now).HasValue ? Filter.From(now).Value.ToString("dd.MM") : "-"));
             _count.Text = catches.Count + " " + Plural(catches.Count, "рыба", "рыбы", "рыб") + (catches.Count > 0 ? " · " + Kg(catches.Sum(c => (long)c.Weight)) : "");
             _area.Visible = Filter.Area != null; PlaceTop();
             if (JournalMode) FillJournal(catches);

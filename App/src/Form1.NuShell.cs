@@ -116,13 +116,21 @@ namespace FisherLogger
                     // PACKS-05: при «Все водоёмы» подмешиваем серверные поимки ВСЕХ водоёмов, где есть свои уловы,
                     // иначе чужие поимки не видны (раньше добавлялся только текущий/выбранный).
                     foreach (var row in d.Catches) if (row.Water is uint wv && wv > 0) waters.Add(wv);
+                    // MERGE-DBG: водоём, открытый на карте сейчас, — даже если своих уловов там ещё нет
+                    try { if (mv.Data?.LocationId is uint mw && mw > 0) waters.Add(mw); } catch { }
+                    NuStatsData.LastMergeLog = "";
                     foreach (var w in waters) NuStatsData.MergeServer(d, w, AdvisorLocName, id => _deepParser.GetFish(id)?.Name ?? "", id => _deepParser.GetItem((uint)id)?.Name ?? "");
+                    if (NuStatsData.LastMergeLog.Length > 0) Log("[MERGE]" + NuStatsData.LastMergeLog);
+                    // MERGE-FIX: подмешанные строки добавлялись в конец списка — журнал показывал «только свои» сверху.
+                    // Пересортировываем по времени, чтобы чужие поимки стояли на своих местах в хронологии.
+                    d.Catches = d.Catches.OrderByDescending(k => k.Time ?? DateTime.MinValue).ToList();
                 }
                 catch { }
                 return d;
             };
             shell.Stats.FishIdByName = n => { try { return _deepParser.GetFishByName(n)?.Id; } catch { return null; } };   // ui01_review3 #7
             shell.Stats.OpenLegacyJournal = () => _tray?.ShowLegacyMain();
+            shell.Stats.Log = m => Log(m);
             // PACKS-01: вкладка «Торговые паки» — лог и демо-уведомление в трей.
             shell.Packs.Log = m => Log(m);
             shell.Packs.NotifyTest = text => { try { ShowPackToast(text); } catch { } };

@@ -171,13 +171,41 @@ namespace FisherLogger
             Theme.StyleButton(b, Theme.ButtonSecondary); b.Click += click; return b;
         }
 
+        private ContextMenuStrip? _speciesMenu;
+
+        /// <summary>UX-FISH: выпадающий список видов рыбы для выбранного водоёма.</summary>
+        private void ShowSpeciesMenu(Button anchor)
+        {
+            try { if (_speciesMenu != null && !_speciesMenu.IsDisposed) _speciesMenu.Dispose(); } catch { }
+            _speciesMenu = null;
+            var m = new ContextMenuStrip { ShowImageMargin = true, ShowCheckMargin = true };
+            for (int i = 1; i < _species.Items.Count; i++)
+            {
+                if (_species.Items[i] is not SpeciesItem si) continue;
+                int idx = i;
+                var it = new ToolStripMenuItem(si.Name) { Checked = _species.SelectedIndex == idx };
+                if (IconLoader.Load(si.IconPath) is Image img) it.Image = new Bitmap(img, new Size(28, 18));
+                it.Click += (s, e) => { try { if (_species.SelectedIndex != idx) _species.SelectedIndex = idx; } catch { } };
+                m.Items.Add(it);
+            }
+            if (m.Items.Count == 0) m.Items.Add(new ToolStripMenuItem("нет видов этого водоёма") { Enabled = false });
+            _speciesMenu = m;   // не уничтожаем в Closed: клик по пункту ещё обрабатывается и обращается к меню
+            m.Show(anchor, new Point(0, anchor.Height + 2));
+        }
+
+        private void DisposeSpeciesMenu()
+        {
+            try { if (_speciesMenu != null && !_speciesMenu.IsDisposed) _speciesMenu.Dispose(); } catch { }
+            _speciesMenu = null;
+        }
+
         private void UpdatePills()
         {
             if (_btnDepth != null) { Theme.StyleButton(_btnDepth, _chkBathy.Checked && _chkBathy.Enabled ? Theme.Accent : Theme.ButtonSecondary); _btnDepth.Enabled = _chkBathy.Enabled; }
             if (_btnOthers != null) Theme.StyleButton(_btnOthers, ShowOthers ? Theme.Accent : Theme.ButtonSecondary);
         }
 
-        public void HideGame() { Hide(); ReturnFocus?.Invoke(); }
+        public void HideGame() { DisposeSpeciesMenu(); Hide(); ReturnFocus?.Invoke(); }
 
         /// <summary>Обновить верхнюю панель (водоём, кнопки рыбы) и точки других игроков после смены водоёма/рыбы/загрузки.</summary>
         private void GameRefresh()
@@ -186,21 +214,27 @@ namespace FisherLogger
             var wi = _water.SelectedItem as WaterItem;
             string name = wi?.LocationId is uint l ? (MapRegistry.Get(l)?.Name ?? _parser.GetLocation(l)?.Name ?? "Водоём") : "Водоём";
             if (_gameTitle != null) _gameTitle.Text = name;
-            // кнопки рыбы этого водоёма (по вашим уловам), «Все рыбы» — первая
+            // UX-FISH: вместо ряда из десятков кнопок (обрезался по ширине) — «Все рыбы» + выпадающий список видов
             _chips.SuspendLayout();
             _chips.Controls.Clear(); _chipButtons.Clear();
             int sel = _species.SelectedIndex;
-            // BUGFIX-05: раньше стоял жёсткий лимит 8 чипов (1 «Все рыбы» + 7 рыб) — на богатых водоёмах
-            // большинство видов обрезалось. Теперь показываем все виды этого водоёма (по вашим уловам).
-            for (int i = 0; i < _species.Items.Count; i++)
+
+            var allBtn = Pill("Все рыбы", (s, e) => { if (_species.SelectedIndex != 0) _species.SelectedIndex = 0; });
+            Theme.StyleButton(allBtn, sel == 0 ? Theme.Accent : Theme.ButtonNeutral);
+            _chips.Controls.Add(allBtn); _chipButtons.Add(allBtn);
+
+            bool hasSel = sel > 0 && sel < _species.Items.Count && _species.Items[sel] is SpeciesItem;
+            string curName = hasSel && _species.Items[sel] is SpeciesItem csi ? csi.Name : "выбрать";
+            var pickBtn = Pill("Рыба: " + curName + "  ▾", (s, e) => { });
+            pickBtn.Click += (s, e) => ShowSpeciesMenu(pickBtn);
+            if (hasSel && _species.Items[sel] is SpeciesItem curIco && IconLoader.Load(curIco.IconPath) is Image cImg)
             {
-                if (_species.Items[i] is not SpeciesItem si) continue;
-                int idx = i;
-                var b = Pill(i == 0 ? "Все рыбы" : si.Name, (s, e) => { if (_species.SelectedIndex != idx) _species.SelectedIndex = idx; });
-                if (i > 0 && IconLoader.Load(si.IconPath) is Image img) { b.Image = new Bitmap(img, new Size(28, 18)); b.ImageAlign = ContentAlignment.MiddleLeft; b.TextImageRelation = TextImageRelation.ImageBeforeText; }
-                Theme.StyleButton(b, idx == sel ? Theme.Accent : Theme.ButtonNeutral);
-                _chips.Controls.Add(b); _chipButtons.Add(b);
+                pickBtn.Image = new Bitmap(cImg, new Size(28, 18));
+                pickBtn.ImageAlign = ContentAlignment.MiddleLeft;
+                pickBtn.TextImageRelation = TextImageRelation.ImageBeforeText;
             }
+            Theme.StyleButton(pickBtn, hasSel ? Theme.Accent : Theme.ButtonNeutral);
+            _chips.Controls.Add(pickBtn); _chipButtons.Add(pickBtn);
             _chips.ResumeLayout();
             // точки других игроков: выбранная рыба или все виды этого водоёма
             if (wi?.LocationId is uint loc && ShowOthers && OthersProvider != null)
