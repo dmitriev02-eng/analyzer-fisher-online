@@ -1,5 +1,27 @@
 # Что нового / Changelog
 
+## 1.4.5 — 13.12.2026 — «поддержка нового протокола игры (Steam и VK Play)»
+**Русский**
+
+Игра обновилась 13.12.2026 и сменила сетевой протокол: кадры теперь идут с заголовком `VSFT` вместо `FB`. Программа понимает новый формат и **сохраняет поддержку старого** — для тех, у кого игра не обновилась.
+
+- **Водоём и локация** — из пакетов (в новом логе игры их больше нет).
+- **Позиция игрока и мини-карта** — точка игрока и круги забросов с временем.
+- **Забросы и панель удочек** — удочка, координаты, наживка, время в воде, глубина, шанс.
+- **Проверки снасти** — глубина, наживка, прикормка, код снасти.
+- **Поклёвки, пустые поклёвки, сводка улова** — вид рыбы, вес, класс, «Забрать».
+- **Игровое время** — из пакетов, совпадает с часами игры.
+- **Инвентарь и каталог предметов** — наживки и названия из нового протокола.
+- **Поимки из нового лога** — `stat: wgtcatch` + `FishInGame/<id>_<name>` (вес и вид), время по часам ПК.
+- **Слияние записи поимки** — вид, определившийся позже, дописывается в сохранённую строку по весу и времени.
+- **Автоопределение сборки игры** — Steam или VK Play — и её сервера по активным соединениям процесса.
+
+**English**
+- Support for the game's new wire protocol (VSFT frames) on both Steam and VK Play clients; the old FB protocol is still supported.
+- Waterbody/location, player position and minimap, casts and rod panel, tackle checks, bites/empty bites/catch summary, in-game time and inventory now come from the new protocol.
+- Player.log catch parsing fixed for the new build (weights/species, PC timestamps); species resolved later is merged into the saved catch row.
+- Game build (Steam/VK Play) and server endpoint are auto-detected.
+
 ## 1.4.4 — 06.12.2026 — «журнал снова показывает других игроков»
 **Русский**
 

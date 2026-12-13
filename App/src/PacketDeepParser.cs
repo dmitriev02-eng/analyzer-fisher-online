@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -1141,6 +1141,140 @@ namespace FisherLogger
             // OVERLAY-03: та же команда несёт позицию и поворот игрока
             var pose = PlayerTrack.Parse(r.Value.data, timestamp);
             if (pose != null && Track.Add(pose)) PlayerPoseDetected?.Invoke(pose);
+        }
+
+        /// <summary>
+        /// NEW-PROTOCOL: данные нового клиента (кадры VSFT). Логический payload (body+bulk) имеет ту же
+        /// раскладку, что старый blob Photon-параметра, поэтому подаём его в те же обработчики.
+        /// Старый путь не меняется. Возвращает события, если они есть.
+        /// </summary>
+        public IReadOnlyList<DeepCatchData> FeedVsftData(int cmd, bool fromServer, byte[] data, DateTime timestamp)
+        {
+            var list = new List<DeepCatchData>();
+            try
+            {
+                if (data == null || data.Length < 4) return list;
+                if (!fromServer)
+                {
+                    if (cmd == 1006)
+                    {
+                        uint pid = BitConverter.ToUInt32(data, 0);
+                        if (pid != 0 && pid <= 100_000_000) LocalPlayerIdDetected?.Invoke(pid);
+                        var pose = PlayerTrack.Parse(data, timestamp);
+                        if (pose != null && Track.Add(pose)) PlayerPoseDetected?.Invoke(pose);
+                    }
+                    else if (cmd == 1120 && ServerCheckDetected != null)
+                    {
+                        var c = ServerCheck.Parse(data, timestamp);
+                        if (c != null) ServerCheckDetected.Invoke(c);
+                    }
+                    else if (cmd == 1110 && data.Length >= 36)
+                    {
+                        // заброс: rod i32@0, xyz f64@4/12/20, наживка uid i64@28 (та же раскладка, что в старом протоколе)
+                        int rod = BitConverter.ToInt32(data, 0);
+                        double cx = BitConverter.ToDouble(data, 4);
+                        double cy = BitConverter.ToDouble(data, 12);
+                        double cz = BitConverter.ToDouble(data, 20);
+                        long baitUid = BitConverter.ToInt64(data, 28);
+                        var ev = new DeepCatchData
+                        {
+                            Timestamp = timestamp, PacketLength = data.Length, MessageType = "CAST_1110", IsClientPacket = true,
+                            CastX = cx, CastY = cy, CastZ = cz, BaitUid = baitUid > 0 ? (uint)baitUid : null, RodIndex = rod,
+                            RawText = "vsft cast rod=" + rod
+                        };
+                        CastDetected?.Invoke(ev);
+                        list.Add(ev);
+                    }
+                    else if (cmd == 1135 && data.Length >= 8)
+                    {
+                        FishTakenDetected?.Invoke(BitConverter.ToInt64(data, 0), timestamp);
+                    }
+                }
+                else if (cmd == 1120 && data.Length >= 25 && data[4] == 1)
+                {
+                    // поклёвка: rod i32@0, flag=1@4, вес i32@5, строка снасти u16-len@9, ... fishId после неё (как в старом протоколе)
+                    int rod = BitConverter.ToInt32(data, 0);
+                    int weight = BitConverter.ToInt32(data, 5);
+                    int slen = BitConverter.ToUInt16(data, 9);
+                    int? fishId = null;
+                    if (weight > 0 && weight <= 200_000 && slen >= 0 && 11 + slen + 20 + 4 <= data.Length)
+                        fishId = BitConverter.ToInt32(data, 11 + slen + 20);
+                    var ev = new DeepCatchData
+                    {
+                        Timestamp = timestamp, PacketLength = data.Length, MessageType = "BITE_1120", IsClientPacket = false,
+                        RodIndex = rod, Weight = weight > 0 && weight <= 200_000 ? (uint)weight : null,
+                        FishLangId = fishId is > 0 and < 100_000 ? (uint)fishId.Value : null,
+                        RawText = "vsft bite rod=" + rod + " weight=" + weight
+                    };
+                    BiteInFullCatchDetected?.Invoke(ev);
+                    list.Add(ev);
+                }
+                else if (cmd == 1120 && data.Length >= 25 && data[4] == 0)
+                {
+                    // s2c 1120 flag=0: ожидание/шанс (старая раскладка: rod i32@0, flag u8@4, chance f32@5)
+                    int rod = BitConverter.ToInt32(data, 0);
+                    float chance = BitConverter.ToSingle(data, 5);
+                    var ev = new DeepCatchData
+                    {
+                        Timestamp = timestamp,
+                        PacketLength = data.Length,
+                        MessageType = "WAIT_1120",
+                        IsClientPacket = false,
+                        RodIndex = rod,
+                        Shance = chance,
+                        RawText = "vsft wait rod=" + rod + " chance=" + chance.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)
+                    };
+                    WaitDetected?.Invoke(ev);
+                    list.Add(ev);
+                }
+                else if (cmd == 1122 && data.Length >= 16)
+                {
+                    // пустая поклёвка: rod i32@0, fish i32@4, windex i32@8, weight i32@12
+                    int rod = BitConverter.ToInt32(data, 0);
+                    uint fid = (uint)BitConverter.ToInt32(data, 4);
+                    uint windex = (uint)BitConverter.ToInt32(data, 8);
+                    uint weight = (uint)BitConverter.ToInt32(data, 12);
+                    var ev = new DeepCatchData
+                    {
+                        Timestamp = timestamp, PacketLength = data.Length, MessageType = "EMPTY_BITE_1122", IsClientPacket = false,
+                        FishLangId = fid > 0 && fid < 100_000 ? fid : null, Weight = weight, RodIndex = rod, Windex = windex > 3 ? null : windex,
+                        RawText = "vsft empty bite rod=" + rod + " fish=" + fid
+                    };
+                    EmptyBiteDetected?.Invoke(ev);
+                    list.Add(ev);
+                }
+                else if (cmd == 1130 && data.Length >= 32)
+                {
+                    // сводка улова (поимка): rod@0, uid@4, рыба@12, вес@16, кол-во@20, наживка@24, водоём@28
+                    int rod = data[0];
+                    uint catchUid = BitConverter.ToUInt32(data, 4);
+                    uint fishLangId = BitConverter.ToUInt32(data, 12);
+                    uint weight = BitConverter.ToUInt32(data, 16);
+                    uint count = BitConverter.ToUInt32(data, 20);
+                    uint baitId = BitConverter.ToUInt32(data, 24);
+                    uint baseId = BitConverter.ToUInt32(data, 28);
+                    if (rod <= 15 && fishLangId > 0 && fishLangId < 100_000 && weight > 0 && weight <= 200_000)
+                    {
+                        var ev = new DeepCatchData
+                        {
+                            Timestamp = timestamp, PacketLength = data.Length, MessageType = "CATCH_SUMMARY", IsClientPacket = false,
+                            FishLangId = fishLangId, Weight = weight,
+                            FishCount = count is > 0 and < 1000 ? (int)count : null,
+                            BaseId = baseId, RodIndex = rod, CatchUid = catchUid,
+                            BaitId = baitId is > 0 and < 100_000 ? baitId : null, BaitSource = "vsft_summary",
+                            Grade = DetermineGrade(weight), RawText = "vsft catch fish=" + fishLangId + " weight=" + weight
+                        };
+                        list.Add(ev);
+                    }
+                }
+                else if (cmd == 105 || cmd == 255)
+                {
+                    if (new VsftProtocol.Frame { Command = cmd, Body = data }.TryGameTime(out DateTime gt))
+                        ServerTimeDetected?.Invoke(gt, timestamp);
+                }
+            }
+            catch { }
+            return list;
         }
 
         // ------------------------------------------------------------------

@@ -1562,6 +1562,36 @@ VALUES (
         /// Обновление существующей записи по record_id с сохранением session_id.
         /// Если строки ещё нет — вставляет её в текущую сессию.
         /// </summary>
+        /// <summary>
+        /// NEW-PROTOCOL: дописать вид/наживку в поимку, сохранённую ранее без вида (из Player.log).
+        /// Ищем по весу (±2 г) и времени (±120 с) среди строк без вида. Возвращает число обновлённых строк.
+        /// </summary>
+        public int UpdateCatchSpecies(long weight, DateTime at, uint? fishLangId, string? fishName, int? windex, uint? baitId, string? baitName)
+        {
+            if (_connection == null || weight <= 0) return 0;
+            try
+            {
+                using var cmd = new SqliteCommand(
+                    "UPDATE catches SET fish_name = COALESCE(NULLIF(fish_name,''), $name), " +
+                    "fish_lang_id = COALESCE(fish_lang_id, $lang), windex = COALESCE(windex, $w), " +
+                    "bait_id = COALESCE(bait_id, $bait), bait_name = COALESCE(NULLIF(bait_name,''), $bname), " +
+                    "status = CASE WHEN status = 'unknown' THEN 'confirmed' ELSE status END, " +
+                    "autodetect_source = COALESCE(NULLIF(autodetect_source,''), 'fish_lang_id') " +
+                    "WHERE abs(weight - $w0) <= 2 AND datetime(timestamp) BETWEEN datetime($from) AND datetime($to) " +
+                    "AND (fish_name IS NULL OR fish_name = '')", _connection);
+                cmd.Parameters.AddWithValue("$w0", weight);
+                cmd.Parameters.AddWithValue("$name", fishName ?? "");
+                cmd.Parameters.AddWithValue("$lang", fishLangId.HasValue ? (long)fishLangId.Value : DBNull.Value);
+                cmd.Parameters.AddWithValue("$w", windex.HasValue ? (long)windex.Value : DBNull.Value);
+                cmd.Parameters.AddWithValue("$bait", baitId.HasValue ? (long)baitId.Value : DBNull.Value);
+                cmd.Parameters.AddWithValue("$bname", baitName ?? "");
+                cmd.Parameters.AddWithValue("$from", at.AddSeconds(-120).ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture));
+                cmd.Parameters.AddWithValue("$to", at.AddSeconds(120).ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture));
+                return cmd.ExecuteNonQuery();
+            }
+            catch { return 0; }
+        }
+
         public void UpdateCatch(CatchData catchData)
         {
             if (catchData == null) return;

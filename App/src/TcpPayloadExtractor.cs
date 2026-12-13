@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 namespace FisherLogger
 {
@@ -9,7 +9,8 @@ namespace FisherLogger
     /// </summary>
     internal static class TcpPayloadExtractor
     {
-        public const int FisherPort = 9205;
+        /// <summary>MULTI-BUILD: порт игры; выставляется по автоопределению (Steam / VK Play), по умолчанию 9205.</summary>
+        public static int FisherPort = 9205;
 
         public static byte[]? Extract(byte[]? frame)
             => Extract(frame, out _, out _);

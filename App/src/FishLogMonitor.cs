@@ -53,8 +53,9 @@ namespace FisherLogger
         private static readonly Regex NewFishRegex = new Regex(
             @"NEW FISH!", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+        // NEW BUILD (13.12.2026): the weight line can carry a decimal separator ("1559,0" / "1559.0").
         private static readonly Regex WgtCatchRegex = new Regex(
-            @"stat:\s*wgtcatch\s+value=(\d+)",
+            @"stat:\s*wgtcatch\s+value=(\d+(?:[.,]\d+)?)",
             RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         private static readonly Regex WpnAssetRegex = new Regex(
@@ -67,6 +68,13 @@ namespace FisherLogger
         // [Successfully loaded: FishInGame/<model>]; it ends at the next cast ("DROP COUR"), the next fishGet /
         // NEW FISH! or after SpeciesWindow. A model load is attached only to the block that is open at that moment.
         // The game writes the model line only when that model is loaded for the first time, so most catches have none.
+        //
+        // NEW BUILD (13.12.2026): the game no longer writes "fishGet" / "NEW FISH!" / "DROP COUR" / "TFBase_N",
+        // so a landing is only visible as a pair "stat: fishwgt value=..." + "stat: wgtcatch value=N" followed by
+        // an optional "Successfully loaded: FishInGame/<model>" line. A bare weight line therefore opens the block,
+        // and the model line right after it attaches to the same block. The old marker path is kept untouched, and
+        // "WeightFromMarker" lets the parser ignore a repeated weight line of a landing it already reported from
+        // the old markers (no double record when both marker sets are present).
         private sealed class CatchBlock
         {
             public long Id;
@@ -74,6 +82,8 @@ namespace FisherLogger
             public DateTime When;
             public readonly List<string> Models = new List<string>();
             public bool Emitted;
+            /// <summary>The weight came from the old marker path (fishGet / NEW FISH!), not from a bare weight line.</summary>
+            public bool WeightFromMarker;
         }
 
         private CatchBlock? _block;
@@ -270,7 +280,8 @@ namespace FisherLogger
                 return;
             }
 
-            // 0. Своя поимка: NEW FISH! + stat: wgtcatch value=N.
+            // 0. Своя поимка: NEW FISH! + stat: wgtcatch value=N (old build) ИЛИ голая строка
+            //    stat: wgtcatch value=N после stat: fishwgt (new build 13.12.2026, без fishGet/NEW FISH!).
             if (NewFishRegex.IsMatch(line))
             {
                 if (_block == null || _block.Weight.HasValue)
@@ -282,22 +293,43 @@ namespace FisherLogger
                 return;
             }
 
-            if (_awaitingNewFishWeight)
+            var wgt = WgtCatchRegex.Match(line);
+            if (wgt.Success)
             {
-                var wgt = WgtCatchRegex.Match(line);
-                if (wgt.Success && int.TryParse(wgt.Groups[1].Value, out int caughtWeight))
+                bool validWeight = TryParseCatchWeight(wgt.Groups[1].Value, out int caughtWeight);
+                if (_awaitingNewFishWeight)
                 {
+                    // OLD format: the weight belongs to the block opened by fishGet / NEW FISH!.
                     _awaitingNewFishWeight = false;
-                    if (caughtWeight >= 1 && caughtWeight <= 200_000)
+                    if (validWeight)
                     {
                         // NEXT-107: reported at the end of the read batch (FlushBlock), together with the model
                         // line of the same block if the game already wrote it.
                         _block ??= new CatchBlock { Id = ++_blockSeq };
                         _block.Weight = caughtWeight;
                         _block.When = Clock();
+                        _block.WeightFromMarker = true;
                     }
                     return;
                 }
+
+                // NEW format: no marker line opens the catch, the weight line itself is the catch.
+                if (validWeight)
+                {
+                    // A hybrid log (old markers + bare weight line) must not record the same landing twice:
+                    // ignore a repeated identical weight of a landing that the marker path already reported.
+                    if (_block != null && _block.WeightFromMarker &&
+                        _block.Weight == caughtWeight && Clock() - _block.When <= SpeciesWindow)
+                        return;
+
+                    if (_block != null && _block.Weight.HasValue)
+                        CloseBlock(); // previous catch of this log: it is complete
+                    _block ??= new CatchBlock { Id = ++_blockSeq };
+                    _block.Weight = caughtWeight;
+                    _block.When = Clock();        // PC local time of reading the line, not a game/server date
+                    _block.WeightFromMarker = false;
+                }
+                return; // weight line is always consumed, even with an implausible value
             }
 
             // 0b. Загрузка ассета снасти (индикатор, не факт экипировки).
@@ -451,6 +483,24 @@ namespace FisherLogger
         private static int ParseIntSafe(string value)
         {
             return int.TryParse(value, out int result) ? result : 0;
+        }
+
+        /// <summary>
+        /// NEW BUILD: stat weight in grams. Integer in the old build; the new build may write "1559,0" or
+        /// "1559.0" (comma or dot decimal separator). Returns false for values outside the plausible range,
+        /// like the old parser did (0 / more than 200 kg).
+        /// </summary>
+        private static bool TryParseCatchWeight(string raw, out int grams)
+        {
+            grams = 0;
+            string normalized = raw.Trim().Replace(',', '.');
+            if (!decimal.TryParse(normalized, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out decimal value))
+                return false;
+            if (value < 1m || value > 200_000m)
+                return false;
+            grams = (int)Math.Round(value, MidpointRounding.AwayFromZero);
+            return grams >= 1 && grams <= 200_000;
         }
 
         public void AddFishMapping(string fishFile, string fishName)

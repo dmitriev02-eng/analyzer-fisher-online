@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
@@ -19,8 +19,11 @@ namespace FisherLogger
 {
     public partial class Form1 : Form
     {
-        private const string SERVER_IP = "178.172.136.226";
-        private const int SERVER_PORT = 9205;
+        // MULTI-BUILD: значения по умолчанию; реальные определяются по процессу игры (Steam / VK Play).
+        private const string DEFAULT_SERVER_IP = "178.172.136.226";
+        private const int DEFAULT_SERVER_PORT = 9205;
+        private string SERVER_IP = GameEndpoint.DefaultIp;
+        private int SERVER_PORT = GameEndpoint.DefaultPort;
         private static readonly byte[] CATCH_MARKER = new byte[] { 0xfb, 0x00, 0x00 };
         private static readonly byte[] EXP_MARKER = new byte[] { 0x30, 0x3a };
         private const int CHAT_WAIT_MS = 30000;
@@ -635,6 +638,13 @@ namespace FisherLogger
                 baitTimeoutTimer.Tick += (s, e) => ProcessBaitTimeouts();
                 baitTimeoutTimer.Start();
 
+                // MULTI-BUILD: раз в 30 с смотрим, какая сборка игры запущена (Steam / VK Play) и её сервер.
+                // Пишем в лог только при изменении — чтобы было видно, что игра распознана.
+                gameProbeTimer = new System.Windows.Forms.Timer();
+                gameProbeTimer.Interval = 30000;
+                gameProbeTimer.Tick += (s, e) => ProbeGameBuild();
+                gameProbeTimer.Start();
+
                 // Захват запускаем последним: Player.log/локация и UI-таймеры
                 // должны работать даже при проблемах с драйвером Npcap.
                 if (_enableCapture)
@@ -645,6 +655,159 @@ namespace FisherLogger
         }
 
         private TableLayoutPanel? _rootLayout;
+
+        private System.Windows.Forms.Timer? gameProbeTimer;
+        private string _gameBuildLogged = "";
+
+        // NEW-PROTOCOL: разбор нового протокола игры (кадры VSFT). Старый FB-путь не затрагивается.
+        private readonly VsftProtocol.Stream _vsftServer = new VsftProtocol.Stream();
+        private readonly VsftProtocol.Stream _vsftClient = new VsftProtocol.Stream();
+        private readonly VsftProtocol.Diagnostics _vsftDiag = new VsftProtocol.Diagnostics();
+
+        // NEW-PROTOCOL: состояние, полученное из нового протокола
+        private DateTime? _vsftGameTime;
+        private int? _vsftSpawnLocId;
+        private bool _vsftHasPos;
+        private double _vsftPosX, _vsftPosY, _vsftPosZ;
+        private DateTime _vsftLastPosLog = DateTime.MinValue;
+        private DateTime _vsftLastTimeLog = DateTime.MinValue;
+        private System.Collections.Generic.Dictionary<int, uint>? _spawnToWater;
+
+        /// <summary>NEW-PROTOCOL: обработать кадр нового протокола (время игры, позиция, заброс, id точки).</summary>
+        private void HandleVsftFrame(VsftProtocol.Frame f)
+        {
+            try
+            {
+                if (f.FromServer)
+                {
+                    if (f.TryGameTime(out DateTime gt))
+                    {
+                        _vsftGameTime = gt;
+                        if ((DateTime.Now - _vsftLastTimeLog).TotalMinutes >= 10)
+                        {
+                            _vsftLastTimeLog = DateTime.Now;
+                            Log("[VSFT] игровое время: " + gt.ToString("dd.MM HH:mm:ss"));
+                        }
+                    }
+                    // NEW-PROTOCOL: водоём приходит прямо в протоколе (в новом логе игры TFBase_N больше нет)
+                    else if (f.Command == 160 && f.Body.Length >= 8)
+                    {
+                        uint wb = BitConverter.ToUInt32(f.Body, 0);
+                        int locid = BitConverter.ToInt32(f.Body, 4);
+                        ApplyVsftLocation(wb, locid);
+                    }
+                    else if (f.Command == 150 && f.Body.Length >= 42)
+                    {
+                        uint wb = BitConverter.ToUInt32(f.Body, 0);
+                        int locid = (int)BitConverter.ToUInt32(f.Body, 38);
+                        ApplyVsftLocation(wb, locid);
+                    }
+                    return;
+                }
+
+                if (f.Command == VsftProtocol.Cmd.PlayerPosition && f.TryPosition(out double x, out double y, out double z))
+                {
+                    // значения записаны как f64, но игра расширяет из float32 — округляем до сантиметров
+                    _vsftPosX = Math.Round(x, 2); _vsftPosY = Math.Round(y, 2); _vsftPosZ = Math.Round(z, 2);
+                    _vsftHasPos = true;
+                    if ((DateTime.Now - _vsftLastPosLog).TotalSeconds >= 30)
+                    {
+                        _vsftLastPosLog = DateTime.Now;
+                        Log("[VSFT] позиция: x=" + _vsftPosX.ToString("0.##", CultureInfo.InvariantCulture)
+                            + " z=" + _vsftPosZ.ToString("0.##", CultureInfo.InvariantCulture)
+                            + (_currentBaseId.HasValue ? " (водоём " + _currentBaseId + ")" : ""));
+                    }
+                }
+                else if (f.Command == VsftProtocol.Cmd.Cast && f.TryCast(out int rod, out double cx, out double cy, out double cz, out long baitUid))
+                {
+                    Log("[VSFT] заброс: удочка " + rod + ", x=" + cx.ToString("0.##", CultureInfo.InvariantCulture)
+                        + " z=" + cz.ToString("0.##", CultureInfo.InvariantCulture) + ", наживка uid=" + baitUid);
+                }
+                else if (f.Command == VsftProtocol.Cmd.RodCheck && f.Body.Length >= 4)
+                {
+                    int locid = BitConverter.ToInt32(f.Body, 0);
+                    if (locid > 0 && locid < 10000)
+                    {
+                        _vsftSpawnLocId = locid;
+                        _currentSpawnLocId = locid;   // старый код использует это поле для поимок
+                        if (WaterForSpawn(locid) is uint wb && _currentBaseId != (int)wb)
+                        {
+                            _currentBaseId = (int)wb;
+                            Log("[VSFT] локация: точка " + locid + " = водоём " + wb + " (" + AdvisorLocName(wb) + ")");
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>NEW-PROTOCOL: применить водоём/точку из нового протокола (s2c 160/150) или из проверки снасти (c2s 1120).</summary>
+        private void ApplyVsftLocation(uint waterbody, int spawnLocId)
+        {
+            try
+            {
+                if (waterbody > 0 && waterbody < 1000)
+                {
+                    bool changed = _currentBaseId != (int)waterbody;
+                    _currentBaseId = (int)waterbody;
+                    if (spawnLocId > 0 && spawnLocId < 10000) _currentSpawnLocId = spawnLocId;
+                    if (changed)
+                        Log("[VSFT] водоём: " + waterbody + " (" + AdvisorLocName(waterbody) + ")" + (spawnLocId > 0 ? ", точка " + spawnLocId : ""));
+                    return;
+                }
+                // водоём неизвестен — пробуем вывести его из id точки по накопленной таблице
+                if (spawnLocId > 0 && spawnLocId < 10000)
+                {
+                    _currentSpawnLocId = spawnLocId;
+                    if (WaterForSpawn(spawnLocId) is uint wb && _currentBaseId != (int)wb)
+                    {
+                        _currentBaseId = (int)wb;
+                        Log("[VSFT] водоём: " + wb + " (" + AdvisorLocName(wb) + ") по точке " + spawnLocId);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>NEW-PROTOCOL: id точки (cmd 1120) → водоём. Таблица берётся из накопленных поимок в БД.</summary>
+        private uint? WaterForSpawn(int spawnLocId)
+        {
+            if (_spawnToWater == null)
+            {
+                _spawnToWater = new System.Collections.Generic.Dictionary<int, uint>();
+                try
+                {
+                    using var c = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + AppPaths.CatchDb + ";Mode=ReadOnly;Pooling=False");
+                    c.Open();
+                    using var q = new Microsoft.Data.Sqlite.SqliteCommand(
+                        "SELECT spawn_locid, location_id, COUNT(*) FROM catches WHERE spawn_locid IS NOT NULL AND location_id IS NOT NULL " +
+                        "GROUP BY spawn_locid, location_id ORDER BY 3 DESC", c);
+                    using var r = q.ExecuteReader();
+                    while (r.Read())
+                    {
+                        int sid = r.GetInt32(0);
+                        if (!_spawnToWater.ContainsKey(sid)) _spawnToWater[sid] = (uint)r.GetInt32(1);
+                    }
+                }
+                catch { }
+            }
+            return _spawnToWater.TryGetValue(spawnLocId, out uint wb) ? wb : (uint?)null;
+        }
+
+        /// <summary>MULTI-BUILD: определить сборку игры и сервер (Steam / VK Play) и сообщить в лог один раз на изменение.</summary>
+        private void ProbeGameBuild()
+        {
+            try
+            {
+                var ep = GameEndpoint.Detect();
+                if (ep == null) return;
+                string tag = (ep.Flavor.Length > 0 ? ep.Flavor : "локальная копия") + "|" + ep.Ip + ":" + ep.Port;
+                if (tag == _gameBuildLogged) return;
+                _gameBuildLogged = tag;
+                Log("Игра: " + (ep.Flavor.Length > 0 ? ep.Flavor : "локальная копия") + " (" + ep.ExePath + "), сервер " + ep.Ip + ":" + ep.Port);
+            }
+            catch { }
+        }
 
         /// <summary>DESIGN-01: блок окна — заголовок (Bahnschrift) + серая подпись справа + содержимое на поверхности.</summary>
         private static Control SectionBox(string title, Control body, string hint = "")
@@ -878,6 +1041,23 @@ namespace FisherLogger
                 }
                 candidates.Add(new CaptureCandidate(dev.Name, dev.Description, friendly, ips));
             }
+            // MULTI-BUILD: определяем сборку игры (Steam / VK Play) и её сервер по активным соединениям процесса
+            bool endpointKnown = false;
+            try
+            {
+                var ep = GameEndpoint.Detect();
+                if (ep != null)
+                {
+                    SERVER_IP = ep.Ip; SERVER_PORT = ep.Port; TcpPayloadExtractor.FisherPort = ep.Port; endpointKnown = true;
+                    Log("Игра: " + (ep.Flavor.Length > 0 ? ep.Flavor : "локальная копия") + " (" + ep.Process + "), сервер " + ep.Ip + ":" + ep.Port);
+                }
+                else
+                {
+                    TcpPayloadExtractor.FisherPort = SERVER_PORT;
+                    Log("Игра не запущена — работаю по порту " + SERVER_PORT + " (сервер уточнится по трафику)");
+                }
+            }
+            catch { }
             var route = OsRouteLookup.ForIPv4(SERVER_IP, out string? routeError);
             Log("Маршрут Windows к " + SERVER_IP + ": " + (route?.ToString() ?? ("не определён (" + routeError + ")")));
             var selection = CaptureInterfaceSelector.Select(candidates, route, CaptureInterfaceOverride);
@@ -950,8 +1130,12 @@ namespace FisherLogger
                     {
                         // TCP — текущие дампы, UDP — Photon-вариант.
                         // Не ограничиваемся только UDP, иначе сломается TCP.
-                        device.Filter = GameTrafficFilter.Bpf(SERVER_IP, SERVER_PORT);
-                        Log("Фильтр: " + device.Filter + " (оба направления)");
+                        // DIAG: FL_CAPTURE_FILTER позволяет временно снять широкий фильтр для анализа (только для диагностики).
+                        string? envFilter = Environment.GetEnvironmentVariable("FL_CAPTURE_FILTER");
+                        device.Filter = string.IsNullOrWhiteSpace(envFilter)
+                            ? GameTrafficFilter.Bpf(endpointKnown ? SERVER_IP : "", SERVER_PORT)   // MULTI-BUILD: неизвестный сервер — фильтр по порту
+                            : envFilter;
+                        Log("Фильтр: " + device.Filter + " (оба направления)" + (string.IsNullOrWhiteSpace(envFilter) ? "" : " [DEBUG override]"));
                     }
                     catch (Exception filterEx)
                     {
@@ -960,12 +1144,28 @@ namespace FisherLogger
 
                     device.StartCapture();
                     Log("Захват начат (открытие адаптера не гарантирует поступление пакетов)");
-                    // NEXT-111: диагностика отсутствия трафика — если за 30 с не пришло ни одного пакета, предупредить.
+                    // NEXT-111: диагностика отсутствия трафика — если за 30 с не пришло ни одного пакета, предупредить
+                    // и MULTI-BUILD: попробовать переопределить сервер (VK Play / другой адрес) и обновить фильтр на лету.
                     _ = System.Threading.Tasks.Task.Run(async () =>
                     {
                         await System.Threading.Tasks.Task.Delay(30000);
-                        if (Volatile.Read(ref totalPackets) == 0)
-                            Log("[CAPTURE] за 30 с не получено ни одного пакета — проверьте маршрут к серверу, VPN-туннель и BPF-фильтр");
+                        if (Volatile.Read(ref totalPackets) != 0) return;
+                        try
+                        {
+                            var ep2 = GameEndpoint.Detect();
+                            if (ep2 != null && (ep2.Ip != SERVER_IP || ep2.Port != SERVER_PORT))
+                            {
+                                SERVER_IP = ep2.Ip; SERVER_PORT = ep2.Port; TcpPayloadExtractor.FisherPort = ep2.Port;
+                                device.Filter = GameTrafficFilter.Bpf(SERVER_IP, SERVER_PORT);
+                                Log("[CAPTURE] сервер уточнён по игре (" + (ep2.Flavor.Length > 0 ? ep2.Flavor : "локальная копия") + "): " + SERVER_IP + ":" + SERVER_PORT + " — фильтр обновлён");
+                                return;
+                            }
+                            if (ep2 != null)
+                                Log("[CAPTURE] игра найдена (" + (ep2.Flavor.Length > 0 ? ep2.Flavor : "локальная копия") + "), сервер " + ep2.Ip + ":" + ep2.Port + ", но пакетов нет — проверьте маршрут/VPN");
+                            else
+                                Log("[CAPTURE] за 30 с не получено ни одного пакета — проверьте маршрут к серверу, VPN-туннель и BPF-фильтр");
+                        }
+                        catch { }
                     });
                 }
                 catch (Exception ex)
@@ -1041,13 +1241,18 @@ namespace FisherLogger
                 if (transportStart + 8 > raw.Length) return;
 
                 byte protocol = raw[23];
-                bool fromServer = srcIp == SERVER_IP;
-                bool toServer = dstIp == SERVER_IP;
-                if (!fromServer && !toServer) return;
-
                 int srcPort = (raw[transportStart] << 8) | raw[transportStart + 1];
                 int dstPort = (raw[transportStart + 2] << 8) | raw[transportStart + 3];
                 if (srcPort != SERVER_PORT && dstPort != SERVER_PORT) return;
+
+                // MULTI-BUILD: направление по IP; если сервер определён иначе (напр. VK Play за другим адресом) — по порту
+                bool fromServer = srcIp == SERVER_IP;
+                bool toServer = dstIp == SERVER_IP;
+                if (!fromServer && !toServer)
+                {
+                    if (dstPort == SERVER_PORT) toServer = true;
+                    else fromServer = true;
+                }
 
                 bool isUdp = protocol == 17;
                 int payloadStart;
@@ -1216,6 +1421,47 @@ namespace FisherLogger
 
             if (DateTime.Now < _diagUntil)
                 LogDiagnosticFrames(payload, fromServer, isUdp);
+
+            // NEW-PROTOCOL: обновлённый клиент игры (13.12.2026) шлёт кадры "VSFT" вместо "FB".
+            // Разбираем их отдельным накопителем и пишем диагностику типов; старый разбор ниже не меняется.
+            try
+            {
+                if (VsftProtocol.Looks(payload))
+                {
+                    var vsftFrames = (fromServer ? _vsftServer : _vsftClient).Feed(payload, fromServer, timestamp);
+                    foreach (var vf in vsftFrames)
+                    {
+                        HandleVsftFrame(vf);
+                        // NEW-PROTOCOL: инвентарь/каталог предметов (cmd 180/181/190) — тот же кодек, что в старом протоколе,
+                        // нужен для названий наживок (иначе поимки висят в waiting_bait).
+                        if (vf.FromServer && InventoryCodec.IsInventoryCmd(vf.Command))
+                        {
+                            try
+                            {
+                                if (InventoryCodec.TryDecode(vf.Command, vf.Payload, vf.At, out var invMsg, out string invErr))
+                                    OnInventory(invMsg!);
+                                else
+                                    Log("[INVENTORY] vsft cmd=" + vf.Command + " отклонено: " + invErr);
+                            }
+                            catch (Exception invEx) { Log("[INVENTORY] vsft: " + invEx.Message); }
+                        }
+                        try
+                        {
+                            foreach (var ev in _deepParser.FeedVsftData(vf.Command, vf.FromServer, vf.Payload, vf.At))
+                                _deepSession.Process(ev);
+                        }
+                        catch { }
+                    }
+                    if (vsftFrames.Count > 0)
+                    {
+                        if (_vsftDiag.Path.Length == 0)
+                            _vsftDiag.Path = System.IO.Path.Combine(AppPaths.BaseDirectory, "logs", "vsft_types.log");
+                        _vsftDiag.Note(vsftFrames);
+                    }
+                    return;
+                }
+            }
+            catch { }
 
             try
             {
@@ -2514,8 +2760,62 @@ namespace FisherLogger
             return changed;
         }
 
+        /// <summary>
+        /// NEW-PROTOCOL: слить данные протокольной сводки с уже сохранённой строкой из Player.log
+        /// (совпадение по весу ±5 г и времени ±120 с, у лог-строки вида ещё нет).
+        /// </summary>
+        private bool TryMergeIntoLogCatch(CatchData data)
+        {
+            if (data == null || data.weight <= 0) return false;
+            try
+            {
+                CatchData? twin = null;
+                DateTime at = data.detected_at == default ? DateTime.Now : data.detected_at;
+                foreach (var c in catches)
+                {
+                    if (c == null || ReferenceEquals(c, data)) continue;
+                    if (c.weight <= 0 || Math.Abs((long)c.weight - (long)data.weight) > 5) continue;
+                    if (!IsFishNameMissing(c.fish_name)) continue;
+                    DateTime ct = c.detected_at == default ? DateTime.Now : c.detected_at;
+                    if (Math.Abs((ct - at).TotalSeconds) > 120) continue;
+                    twin = c;
+                    break;
+                }
+                if (twin == null) return false;
+
+                if (!IsFishNameMissing(data.fish_name)) twin.fish_name = data.fish_name;
+                twin.fish_lang_id ??= data.fish_lang_id;
+                if (twin.bait_id == null) twin.bait_id = data.bait_id;
+                if (string.IsNullOrEmpty(twin.bait_name)) twin.bait_name = data.bait_name;
+                twin.windex ??= data.windex;
+                if (twin.quality == null) twin.quality = data.quality;
+                twin.status = "confirmed";
+                EnrichCatchStatic(twin);
+                _db?.UpdateCatch(twin);
+                Log("[MERGE] вид/наживка добавлены к поимке " + twin.weight + "гр: " + CatchDisplay.Fish(twin)
+                    + (string.IsNullOrEmpty(twin.bait_name) ? "" : " (" + twin.bait_name + ")"));
+                return true;
+            }
+            catch { return false; }
+        }
+
         private void OnDeepCatchEnriched(CatchData data)
         {
+            // NEW-PROTOCOL: строка поимки могла быть создана из Player.log (вес без вида) — тогда обновляем ЕЁ,
+            // иначе вид/наживка останутся в отдельной «протокольной» строке и в журнале будет «Неизвестно».
+            if (TryMergeIntoLogCatch(data)) return;
+            // NEW-PROTOCOL: даже если экземпляр лог-поимки не нашёлся в памяти — дописываем вид в БД по весу и времени.
+            try
+            {
+                if (data?.weight > 0 && !IsFishNameMissing(data.fish_name))
+                {
+                    DateTime at = data.detected_at == default ? DateTime.Now : data.detected_at;
+                    int n = _db?.UpdateCatchSpecies(data.weight, at, data.fish_lang_id, data.fish_name, data.windex, data.bait_id, data.bait_name) ?? 0;
+                    if (n > 0) Log("[MERGE-DB] вид/наживка записаны в поимку " + data.weight + " гр (" + n + " строка): " + data.fish_name);
+                }
+            }
+            catch { }
+
             // FULL_CATCH уже сохранён, сводка дописала наживку — снимаем «...».
             if (data.status == "waiting_bait")
             {
@@ -4171,6 +4471,18 @@ namespace FisherLogger
                     {
                         Log("[AUTODETECT] Рыба определена по fish_lang_id=" +
                             (c.fish_lang_id?.ToString() ?? "?") + ": " + fish.Name);
+                        // NEW-PROTOCOL: вид определился позже, чем соответствующая строка легла в БД
+                        // (поимка из Player.log) — дописываем вид/наживку в сохранённую строку по весу и времени.
+                        try
+                        {
+                            if (c.weight > 0)
+                            {
+                                DateTime at = c.detected_at == default ? DateTime.Now : c.detected_at;
+                                int n = _db?.UpdateCatchSpecies(c.weight, at, c.fish_lang_id, c.fish_name, c.windex, c.bait_id, c.bait_name) ?? 0;
+                                if (n > 0) Log("[MERGE-DB] вид записан в поимку " + c.weight + " гр: " + fish.Name);
+                            }
+                        }
+                        catch { }
                     }
                 }
                 if (!c.fish_lang_id.HasValue && fish.Id > 0)

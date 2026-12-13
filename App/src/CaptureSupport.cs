@@ -219,8 +219,10 @@ namespace FisherLogger
     /// <summary>NEXT-107: the game-traffic filter, as a BPF string and as the equivalent managed check.</summary>
     public static class GameTrafficFilter
     {
-        /// <summary>Both directions (host = src or dst, port = src or dst), TCP and UDP.</summary>
-        public static string Bpf(string serverIp, int port) => "(tcp port " + port + " or udp port " + port + ") and host " + serverIp;
+        /// <summary>Both directions (host = src or dst, port = src or dst), TCP and UDP. Empty serverIp = port-only (любой хост на порту игры).</summary>
+        public static string Bpf(string serverIp, int port) => string.IsNullOrEmpty(serverIp)
+            ? "(tcp port " + port + " or udp port " + port + ")"
+            : "(tcp port " + port + " or udp port " + port + ") and host " + serverIp;
 
         /// <summary>Managed equivalent applied to an Ethernet-framed IPv4 frame (after normalization).</summary>
         public static bool Matches(byte[] ethFrame, string serverIp, int port, out bool fromServer)
